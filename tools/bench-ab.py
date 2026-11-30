@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# 许可：CC0-1.0，公共领域贡献，无任何限制。
 """A/B 交错压测 llama-server 的 decode 速度。
 
 设计要点（遵循本机压测铁律）：
@@ -84,3 +83,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+# 许可：CC0-1.0，公共领域贡献，无任何限制。

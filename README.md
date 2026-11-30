@@ -61,7 +61,11 @@
 │   ├── 2026-11-23-P0P1P2执行记录.md      # 向量检索底座与可观测性落地
 │   ├── 2026-11-23-Inkling-2-Mini-对比与可替换性判定.md # 新 looped 模型 vs 本机 35B 的可替换性
 │   ├── 2026-11-23-C类工程侧执行记录.md   # 全量 RAG 混合重排、工具接入、结构化输出
-│   └── 2026-11-*.md                     # 每日增量专题与运行快照（最新 2026-11-23-daily-report.md），见「近期同步」
+│   ├── 2026-11-26-daily-report.md       # 全字段实测、字段结构漂移、上游 +42 build
+│   ├── 2026-11-27-daily-report.md       # v1.1.0 正式版、rdna-boosts 认知、进程重启口径
+│   ├── 2026-11-29-daily-report.md       # 磁盘 MoE cache 证伪、Vulkan FA PR、#31802 归类修正
+│   ├── 2026-11-30-daily-report.md       # JSON escaping 只影响 ngram-mod、AMD 周度基准 P0 核验
+│   └── 2026-11-*.md                     # 每日增量专题与运行快照，见「近期同步」
 ├── models/
 │   ├── qwen3.6-35b-a3b-moe/             # start.sh + benchmarks + legacy-params
 │   ├── qwen3.8-27b/                     # 基座说明 + 调优结论
@@ -90,6 +94,7 @@
 │   ├── gguf_probe.py                    # 判定 PLE 布局后再定参数
 │   ├── bench-*.py  spec-grid*.sh        # 测速与投机解码网格
 │   ├── bench-ab.py                      # 交错 A/B 压测（uuid 避缓存 + 中位数）
+│   ├── bench-ledger.py                  # ★ A/B 六属性 + 指纹保鲜台账（指纹变则旧结论 STALE）
 │   ├── test-npu.py  test-sampling.py    # NPU 与采样验证
 │   ├── analyze_prompt_dump.py           # 请求快照分析：稳定公共前缀 token 数与预加载判定
 │   ├── kv_cache_probe.py                # 逐槽 KV / cache-ram 占用探针
@@ -418,6 +423,31 @@ git log --oneline --all --grep='<PR号>' -i
 ### 五、新增工具
 
 - `tools/sniff-port.py`：`psutil` 高频采样定位连向指定端口的本机进程（短连接轮询抓不到时的补充），与 `tools/who-connects.py` 配套。
+
+## 近期同步（2026-11-26 ~ 11-30）：投机策略锁定、缓存证伪、A/B 台账
+
+### 一、JSON escaping 只打崩 ngram-mod，native MTP 不受影响
+
+P0 一手技术原文（Mac Studio M5 Ultra，2400+ runs）实测：`--spec-type ngram-mod` 在 plain-code 场景接受率 79% / +56% decode，包装成 JSON tool-call 后降到 **10.9% / 净加速归零**；native MTP 在 JSON 场景仍 79–82% / +61–63%。根因是 prompt lookup 靠 token ID 字面精确匹配，JSON 转义打碎公共前缀；MTP 从 hidden states 预测不依赖复制。
+
+本机 `--spec-type draft-mtp` 策略获直接佐证：**不切 ngram-mod、不调 n-max**。边界：strict `json_schema` + low effort 下 MTP 出现过 4096-token whitespace loop（他人实测），本机结构化输出须人工核对。详见 `docs/2026-11-30-daily-report.md` 与 `docs/10` 第十一节。
+
+### 二、MoE cache 是「省内存」不是「提速」
+
+上游 draft PR #33248 一手实测（M3 Pro Q6_K）：磁盘 host cache 使 42.37 → 18–23 t/s，RSS 21.39 → 10.10 GiB；FLE 论文中 n-gram drafting / expert prefetch 均为负结果。**A1 候选择弃**——禁止把「加缓存」等同提速，判据必须同时看 decode 中位数与 prefill TTFT。
+
+### 三、MTP 状态字段彻底不可信
+
+`/props.speculative.types` 恒 `"none"`；`/slots[0].speculative` 是 bool；`params.speculative` 在 11-26 消失、11-27 重现、11-29 再缺失。任何自动化脚本禁止依赖单一字段，固定判据 = `ps` 的 `--spec-type draft-mtp -md ...MTP-ONLY...` + `/metrics` 非零计数。
+
+### 四、prefill 短板有了同硬件对标方向
+
+Strix Halo Vulkan pp 修复后 vs ROCm（kblip，他人实测）：16k 633/346、32k 578/213、64k 491/117 t/s；depth 0 时 ROCm 略胜。支持本机维持 Vulkan RADV 栈，A2 补测仍用 `llama-bench -p 4096 -n 0`。上游 v1.1.0 弃用 `llama_batch`、MoE cache 移出 graph → 本机 type 101 fork 只做逐 PR cherry-pick，禁整包升级。
+
+### 五、新增工具
+
+- `tools/bench-ab.py`：交错 A/B 压测，随机 uuid 前缀避开 LCP 缓存，预热 2 次丢弃，读 `timings.predicted_per_second` 取中位数。
+- `tools/bench-ledger.py`：A/B 调优的六属性（State/Transitions/Pre/Post/Invariant/Liveness）+ 环境指纹保鲜台账。bench 脚本 sha256、启动参数、模型路径任一变化即把旧结论标 `STALE`，强制重跑；`cover` 检查参数改动是否被断言覆盖，`selfcheck` 植入劣化样本验证 harness 可检出。**解决「旧结论沿用」的方法论工具**。
 
 ## 通用前置（必读）
 

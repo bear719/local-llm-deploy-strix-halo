@@ -31,10 +31,10 @@
 | 模态 | text + vision + video（mmproj f16） | `/props` |
 | 投机解码 | `draft-mtp`，`--spec-draft-n-max 2`，MTP head 为 `Q4_K_M` | `/slots[0].params.speculative.types` + `ps` + `/metrics` 三处交叉验证 |
 | KV 精度 | `-ctk/-ctv q8_0` | `ps` |
-| decode 实测 | **68–88 t/s 区间**（2026-11-18~25 连续实测：82.50 / 81.88 / 82.33 / 81.6 / 81.69 / 87.75 / **79.34**；11-18~23 口径 `n_predict=64`、temp 0；11-25 为 `n128` 三测 76.96/79.99/79.34 中位，**两种口径不可直接比**） | 本机实测，`timings.predicted_per_second` |
-| MTP 接受率 | 80.6–84.8%（11-18~25 实测；11-25 为 84.78%；**跨重启归零，仅同日起点后可比**） | `/metrics` |
-| 二进制 | b10824-75147a27e（上游已达 `b12686`，落后 ≈1862 build） | 本机 `/props` + releases API |
-| 监听地址 | `0.0.0.0`（连续 48+ 日未收窄；8080 已加 `--api-key-file`，无 key 访问 401） | `ps` |
+| decode 实测 | **68–88 t/s 区间**（2026-11-18~30 连续实测：82.50 / 81.88 / 82.33 / 81.6 / 81.69 / 87.75 / 79.34 / 79.90 / 85.06 / 80.57 / **84.20**；11-18~23 口径 `n_predict=64`、temp 0；11-25 为 `n128`、11-26~30 多为 `n64`，**口径不同不可直接比**；短样本抖动 ±5，跨日不 declare 提升） | 本机实测，`timings.predicted_per_second` |
+| MTP 接受率 | 80.6–86.6%（11-18~30 实测；11-30 为 85.62%；**跨重启归零，仅同日起点后可比**） | `/metrics` |
+| 二进制 | b10824-75147a27e（上游已达 `b12847`，落后 ≈2023 build） | 本机 `/props` + releases API |
+| 监听地址 | `0.0.0.0`（连续 52+ 日未收窄；8080 已加 `--api-key-file`，无 key 访问 401） | `ps` |
 
 > 交叉验证方法值得复用：`/slots` 的 `speculative.types`、进程命令行参数、`/metrics` 里的 draft 计数三处若不一致，说明配置没真正生效。
 
@@ -69,12 +69,12 @@
 
 | 维度 | 本机现状 | 社区同硬件参考 | 差距 / 动作 |
 |---|---|---|---|
-| decode（35B-A3B MoE） | **68–88 t/s 区间**（2026-11-18~25，MTP n=2；11-25 中位 79.34） | 同模型 Q4_K_M + MTP **93 t/s**（同硬件 Vulkan）；无 MTP 62 t/s；UD-Q4 MTP n=4 约 77.7 t/s（Metal 另类硬件） | 已第一梯队；`--moe-cache-mib` 在 `-ngl 999` 下被自动禁用，**该候选作废**；n-max 3→4 或有 +3~6%（需质量人核） |
+| decode（35B-A3B MoE） | **68–88 t/s 区间**（2026-11-18~30，MTP n=2；11-30 中位 84.20） | 同硬件 Gufo ROCm10.1 35B-A3B **81.9 t/s**（getrigbase），本机基本持平；同模型 Q4_K_M + MTP 93 t/s（同硬件 Vulkan）；无 MTP 62 t/s | 已第一梯队；`--moe-cache-mib` 在 `-ngl 999` 下被自动禁用，**该候选作废**；同硬件证据 n=3/4 更慢，**维持 n=2** |
 | prefill | 短样本无效；历史 `/metrics` avg 约 365 | pp512 414（27B Q4）；pp8192 1409（30B-A3B） | **本机短板**，标准复核须 `llama-bench -p 512`；勿引用短样本数字 |
 | 上下文 | 262144 全量 | 社区多默认 128k 规避长 prefill；**实测长窗口会吃掉大部分 MTP 收益（空窗 3.1× → 256K 1.15×）** | 本机满配，长会话下需单测 MTP on/off |
 | KV cache | q8_0 | 上游有 Vulkan Q4_0 KV fast path（未合并进本机 build）；AMD 侧 #31234（HIP FATTN q4_0/q8_0 KV）未落地 | 可 cherry-pick |
-| MTP 加速 | n-max 2，接受率 80.6–84.8%（11-18~25；11-25 为 84.78%） | n=2→73.0 / n=3→76.0 / n=4→77.7 / n=5→74.7 t/s（M2 Ultra 同模型）；**采样器必须与 drafter 对齐**，否则接受率 59.6%→45.7% 且墙钟慢 2.8× | 提 n-max 后需 A/B 质量人核；接受率下滑时优先试换 Q8 草稿头；**#27950 的 fix 已落地本机，见第七节** |
-| 上游版本 | b10824（11-25 落后 **1862** build） | b12686（2026-11-24 22:45Z） | 定制 fork **不可整包替换**，只做 cherry-pick 评估；先备 mesa deb |
+| MTP 加速 | n-max 2，接受率 80.6–86.6%（11-18~30；11-30 为 85.62%） | n=2→73.0 / n=3→76.0 / n=4→77.7 / n=5→74.7 t/s（M2 Ultra 同模型）；同硬件 n=2 保留 71%、n=3/4 更慢（getrigbase）；**采样器必须与 drafter 对齐**，否则接受率 59.6%→45.7% 且墙钟慢 2.8× | **维持 n-max 2**，提 n-max 需 A/B 质量人核；JSON 转义只打崩 ngram-mod（79%→10.9%），native MTP 不受影响；**#27950 的 fix 已落地本机，见第七节** |
+| 上游版本 | b10824（11-30 落后 **2023** build） | b12847（2026-11-29 18:11Z）；v1.1.0 已弃用 `llama_batch`、MoE cache 移出 graph | 定制 fork **不可整包替换**，只做 cherry-pick 评估；先备 mesa deb |
 | 驱动栈 | Mesa 26.0.8 **钉死 + apt-mark hold** | 新版本可用但曾致 Vulkan 全崩 | 稳定性优先，刻意不跟 |
 | 出片 steps | 12 | 20–30 | 回滚 20 |
 
@@ -215,6 +215,21 @@ cd $HOME/llama-qwen4exp-rocmfpx && git pull && cmake --build build-vk4 --target 
 3. **配置类修复与文本类修复分开记账**，配置是「状态」，会漂移，需要每轮巡检复核；文档是「快照」，不需要。
 
 > 同理适用于启动参数：面板改完要从 `ps` 命令行回读一遍，确认新参数真的进了进程。
+
+---
+
+## 十一、2026-11-26 ~ 11-30 增量结论
+
+四条新增判据，均为「推翻旧口径」或「锁定边界」性质：
+
+1. **JSON escaping 只打崩 ngram-mod，native MTP 不受影响**（P0 一手技术原文，Mac Studio M5 Ultra 2400+ runs）：`--spec-type ngram-mod` 在 plain-code 接受率 79% / +56% decode，包装成 JSON tool-call 后降到 **10.9% / 净加速 0%**；native MTP 在 JSON 场景仍 79–82% / +61–63%。根因是 prompt lookup 靠 token ID 字面精确匹配，JSON 转义（`\n`、`\"`、`\\`）打碎公共前缀；MTP 从 hidden states 预测不依赖复制。**本机 `--spec-type draft-mtp` 正确，禁止切 ngram-mod**。边界：strict `json_schema` + low effort 下 DeepSeek MTP 出现过 4096-token whitespace loop，结构化输出仍须人工核对。
+2. **MTP 状态字段持续漂移，单一字段判据彻底作废**：`/props.speculative.types` 恒为 `"none"`；`/slots[0].speculative` 为 bool；`params.speculative` 字段在 11-26 消失、11-27 又出现、11-29 再缺失。固定判据 = `ps` 的 `--spec-type draft-mtp -md ...MTP-ONLY...` + `/metrics` 非零计数，两处交叉。
+3. **MoE cache 是「省内存」不是「提速」**（#33248 draft + FLE 论文双证据）：M3 Pro Q6_K 磁盘 host cache 使 42.37 → 18–23 t/s（RSS 21.39→10.10 GiB）；FLE 的 n-gram drafting / expert prefetch 均为负结果。**A1 候选择弃，禁止把加缓存等同提速**。
+4. **prefill 短板有对标方向了**（P2 同硬件 kblip）：Strix Halo Vulkan pp 修复后 vs ROCm —— 16k 633/346、32k 578/213、64k 491/117 t/s；depth 0 时 ROCm 略胜。支持本机维持 Vulkan RADV 栈，A2 补测仍用固定 `llama-bench -p 4096 -n 0`。
+
+**口径纪律补充**：11-26~30 的 decode 多为 `n64`（与 11-25 的 `n128` 不同），短样本抖动 ±5 t/s；79.90 / 85.06 / 80.57 / 84.20 四个中位数的差异全部归为条件抖动，**不做趋势判断、不 declare 提升**。接受率同上（delta 小样本 72.73% 与累计 78.53% 不可混用）。
+
+**上游版本**：v1.1.0（11-26）弃用 `llama_batch`、MoE cache 移出 `llama-graph`、ggml 升 v1.1.1；11-30 上游 b12847，本机落后 ≈2023 build。本机 fork 含 type 101 定制，**整包升级路径受阻，只做逐 PR cherry-pick**。`stew675/llama-cpp-rdna-boosts`（HN 446 分）明确支持 gfx1151，但为 HIP/ROCm 补丁集，本机 Vulkan 栈不可直接套用。
 
 ---
 
