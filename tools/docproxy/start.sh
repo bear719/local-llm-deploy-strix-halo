@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# 许可：CC0-1.0，公共领域贡献，无任何限制。
 # docproxy 启动脚本（供 MCSManager 通用实例 / systemd 使用）
 # 关键：前台阻塞运行，MCSManager 靠前台主进程判定实例存活，切勿后台化（nohup &）。
 set -u
@@ -45,6 +46,16 @@ DUMP_PROMPT="${DUMP_PROMPT-1}"
 # 导致 lc 看不到取证数据。固定到 lc 家目录，配合 0o755/0o644 权限位可读。
 DUMP_DIR="${DUMP_DIR-/home/<user>/.cache/docproxy_prompt_dump}"
 
+# ---- 对外鉴权端口（2026-12-02）----
+# 目的：把 18090 重新开放到公网，同时补上 docproxy 自身缺失的入口鉴权。
+# 结构：本机 18090 不校验（本机各应用零改动）；对外口 18091 强制 Bearer。
+#       frp 侧映射 localPort=18091 → remotePort=18090，公网地址仍是 18090。
+# 为什么不按来源 IP 区分：frp 穿透到本机的源地址恒为 127.0.0.1，无法区分。
+# 回滚：AUTH_PORTS 设为空串（只剩本机口），并注释 frpc.toml 的 port18090。
+# key 复用上游 8080 的 .llama-api-key（2026-12-02 决策），轮换 = 改文件 + 重启两服务。
+AUTH_PORTS="${AUTH_PORTS-18091}"
+CLIENT_KEY_FILE="${CLIENT_KEY_FILE-/home/<user>/.llama-api-key}"
+
 PY="/home/<user>/.workbuddy/binaries/python/envs/default/bin/python"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$SCRIPT_DIR/tools/docproxy.py"   # 与 start-docproxy.sh 同目录
@@ -76,7 +87,14 @@ export NPU_SIDECAR
 export NPU_ASR_FIX
 export DUMP_PROMPT
 export DUMP_DIR
+export AUTH_PORTS
+export CLIENT_KEY_FILE
 echo "[OK] 启动 docproxy :$PORT -> $UPSTREAM  mode=$PROXY_MODE"
+if [ -n "$AUTH_PORTS" ]; then
+  echo "[OK] 对外鉴权口 :$AUTH_PORTS 强制 Bearer（key=$CLIENT_KEY_FILE）"
+else
+  echo "[OK] 对外鉴权口已关闭（AUTH_PORTS 为空，仅本机可访问）"
+fi
 if [ -n "$NPU_UPSTREAM" ]; then
   echo "[OK] NPU 旁路已启用 -> $NPU_UPSTREAM  tag=$NPU_MODEL_TAG  mem水位=${NPU_MIN_MEMAVAIL_MIB}MiB"
   echo "[OK] ASR 纠错=${NPU_ASR_FIX:-0}  sidecar=${NPU_SIDECAR:-0}"

@@ -65,6 +65,8 @@
 │   ├── 2026-11-27-daily-report.md       # v1.1.0 正式版、rdna-boosts 认知、进程重启口径
 │   ├── 2026-11-29-daily-report.md       # 磁盘 MoE cache 证伪、Vulkan FA PR、#31802 归类修正
 │   ├── 2026-11-30-daily-report.md       # JSON escaping 只影响 ngram-mod、AMD 周度基准 P0 核验
+│   ├── 2026-12-01-daily-report.md       # prefill 基线闭合 pp4096 1463.91、#32224 HIP 限定、A1 改判
+│   ├── 2026-12-02-daily-report.md       # b12904/#32528 int8 MMQ 未落地、H3 时长成本杠杆
 │   └── 2026-11-*.md                     # 每日增量专题与运行快照，见「近期同步」
 ├── models/
 │   ├── qwen3.6-35b-a3b-moe/             # start.sh + benchmarks + legacy-params
@@ -448,6 +450,27 @@ Strix Halo Vulkan pp 修复后 vs ROCm（kblip，他人实测）：16k 633/346�
 
 - `tools/bench-ab.py`：交错 A/B 压测，随机 uuid 前缀避开 LCP 缓存，预热 2 次丢弃，读 `timings.predicted_per_second` 取中位数。
 - `tools/bench-ledger.py`：A/B 调优的六属性（State/Transitions/Pre/Post/Invariant/Liveness）+ 环境指纹保鲜台账。bench 脚本 sha256、启动参数、模型路径任一变化即把旧结论标 `STALE`，强制重跑；`cover` 检查参数改动是否被断言覆盖，`selfcheck` 植入劣化样本验证 harness 可检出。**解决「旧结论沿用」的方法论工具**。
+
+## 近期同步（2026-12-01 ~ 12-02）：prefill 基线闭合、上游 int8 MMQ 甄别、docproxy 双端口鉴权
+
+两篇运行快照：`docs/2026-12-01-daily-report.md`、`docs/2026-12-02-daily-report.md`，加 `docs/10` 第十二节。
+
+### 一、prefill 终于有可比基线了
+
+`llama-bench -p4096` 实测 **1463.91 ± 22.39 t/s**（复测 1438.09 ± 13.39），此前「无有效基线」与 HTTP 短样本 365 t/s 全部作废。`-fa off` / `-ub 2048` 与常驻实例共存时报 `failed to create context`，不构成 A/B → 维持 `-fa on / -ub 1024`。16K/32K 长上下文仍需先暂停常驻实例再补测。
+
+### 二、两条 Vulkan/HIP 新 PR 的取舍
+
+- `#32224`（merged，HIP RDNA3.5 few-row MMQ，gfx1151 +32%）—— **HIP/ROCm 专用**，本机 Vulkan RADV 不适用，fork 未落地，勿因新闻标题 cherry-pick。
+- `#32528`（b12904，Vulkan cm1 int8 MMQ fma 折叠，独显 pp +3.36~14.69%）—— **限 int8 MMQ 路径**，本机 Q5_K_M 是否命中未 A/B，未落地前不进生产。上游落后扩大到 ≈2080 build，只逐 PR cherry-pick。
+
+### 三、出片侧：时长是比分辨率更大的成本杠杆
+
+魔搭 AMD 48G H3 实测（他人实测）：8 步 + Turbo LoRA 263.3 s vs 20 步 618.9 s（省 57.5%）；帧数翻倍使耗时 4.82×，揭示「17 s 固定开销 + 每步 7.9 s」。本机合规预算仍 `576×1024 / 90 帧 / 3.75s`。B2（steps 12 / 800×448 横屏）与 B8（8188 无监听）两项漂移延续。
+
+### 四、docproxy 双端口鉴权（公网重开且不裸奔）
+
+`tools/docproxy/` 更新：`AUTH_PORTS`（默认 `18091`）列出的端口强制 Bearer / `x-api-key`（`hmac.compare_digest`），本机口 `18090` 免鉴权，应用侧零改动；frp 映射 `localPort 18091 → remotePort 18090`，公网地址不变。key 复用上游 8080 的 `.llama-api-key`（600 权限文件），轮换 = 改文件 + 重启。设计前提：frp 穿透到本机源恒 `127.0.0.1`，无法按来源区分，只能端口分离。回滚：`AUTH_PORTS=` 置空 + 注释 frpc 的 `port18090`。
 
 ## 通用前置（必读）
 

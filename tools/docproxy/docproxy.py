@@ -31,6 +31,7 @@
 """
 import argparse
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -38,6 +39,7 @@ import re
 import select
 import socket
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -67,6 +69,33 @@ def _load_upstream_key() -> str:
 
 
 UPSTREAM_KEY = _load_upstream_key()
+
+# ---- 入口鉴权（2026-12-02）----
+# 需求：把 18090 重新暴露到公网，但 docproxy 自身原先没有任何入口鉴权。
+# 难点：frp 穿透到本机后源 IP 恒为 127.0.0.1，无法用「来源 IP」区分公网/本机流量。
+# 因此采用「双端口分离」：
+#   - 本机口（默认 18090）：不校验，WorkBuddy / OpenClaw / localrouter / jev-local 零改动；
+#   - 对外口（列在 AUTH_PORTS，默认 18091）：强制校验 Bearer key，frp 映射 18091→公网 18090。
+# key 与上游 8080 复用同一文件（2026-12-02 决策），便于单点轮换。
+# AUTH_PORTS 设为空串 = 不开放任何鉴权端口（即回到「仅本机可用」）。
+CLIENT_KEY_FILE = os.environ.get("CLIENT_KEY_FILE", "/home/<user>/.llama-api-key")
+AUTH_PORTS = {int(x) for x in re.split(r"[,\s]+",
+                                        (os.environ.get("AUTH_PORTS") or "").strip())
+              if x.isdigit()}
+
+
+def _load_client_key() -> str:
+    env = (os.environ.get("CLIENT_API_KEY") or "").strip()
+    if env:
+        return env
+    try:
+        with open(CLIENT_KEY_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+CLIENT_KEY = _load_client_key()
 
 # 默认给转发请求注入 chat_template_kwargs.enable_thinking=false。
 # 背景（2026-10-02 实测）：Qwen3.6-35B-A3B 的模板默认开思考链，通用 OpenAI 客户端
@@ -724,6 +753,39 @@ class Handler(BaseHTTPRequestHandler):
         if LOG_REQUESTS:
             sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % a))
 
+    # ---- 入口鉴权（2026-12-02）----
+    def _auth_required(self):
+        """当前连接落在 AUTH_PORTS 之一 → 必须校验凭据。"""
+        return int(getattr(self.server, "server_port", 0) or 0) in AUTH_PORTS
+
+    def _check_auth(self):
+        """返回 True = 放行；False = 已回 401/503 且连接关闭。"""
+        if not self._auth_required():
+            return True
+        if not CLIENT_KEY:
+            # 配了对外口但 key 文件读不到：拒绝服务而不是裸奔。
+            self.close_connection = True
+            self._send(503, {"error": "auth not configured: client key file empty"})
+            return False
+        hdr = (self.headers.get("Authorization") or "").strip()
+        tok = hdr[7:].strip() if hdr.lower().startswith("bearer ") else ""
+        if not tok:
+            tok = (self.headers.get("x-api-key") or "").strip()
+        if tok and hmac.compare_digest(tok, CLIENT_KEY):
+            return True
+        self.close_connection = True  # 未读 body 会污染 keep-alive，直接断连
+        data = json.dumps({"error": {"message": "invalid api key",
+                                     "type": "unauthorized"}},
+                          ensure_ascii=False).encode()
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("WWW-Authenticate", 'Bearer realm="docproxy"')
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+        return False
+
     def _write_chunk(self, data, last=False):
         """写一块 chunked 数据；客户端已断开返回 False。last=True 写终止块。"""
         try:
@@ -787,6 +849,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(n) if n else b""
 
     def do_GET(self):
+        if not self._check_auth():
+            return
         p = self.path.split("?")[0].rstrip("/")
         if p in ("", "/health"):
             self._send(200, {"status": "ok", "proxy": "docproxy",
@@ -814,6 +878,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        # 鉴权先于读体：未授权请求不消费 body（可能是 100 MB 级上传），直接断连。
+        if not self._check_auth():
+            return
         raw = self._read_body()
         try:
             body = json.loads(raw) if raw else {}
@@ -958,7 +1025,22 @@ def main():
     else:
         print(f"docproxy :{a.port} -> {UPSTREAM}  mode={PROXY_MODE}")
         print(build_catalog()[:400] or "(索引为空)")
-        ThreadingHTTPServer(("127.0.0.1", a.port), Handler).serve_forever()
+        main_srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+        servers = [main_srv]
+        # 对外鉴权口（同进程，共享同一 Handler；按 server_port 判定是否强制鉴权）
+        for spec in sorted(AUTH_PORTS):
+            if spec == a.port:
+                continue
+            if not CLIENT_KEY:
+                print(f"[ERROR] 对外口 :{spec} 未启动：{CLIENT_KEY_FILE} 读不到 key",
+                      file=sys.stderr)
+                continue
+            srv = ThreadingHTTPServer(("127.0.0.1", spec), Handler)
+            threading.Thread(target=srv.serve_forever, daemon=True,
+                             name=f"auth-{spec}").start()
+            servers.append(srv)
+            print(f"[OK] 对外鉴权口 :{spec}（强制 Bearer，key 来自 {CLIENT_KEY_FILE}）")
+        main_srv.serve_forever()
 
 
 if __name__ == "__main__":
