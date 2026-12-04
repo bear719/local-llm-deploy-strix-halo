@@ -472,6 +472,26 @@ Strix Halo Vulkan pp 修复后 vs ROCm（kblip，他人实测）：16k 633/346�
 
 `tools/docproxy/` 更新：`AUTH_PORTS`（默认 `18091`）列出的端口强制 Bearer / `x-api-key`（`hmac.compare_digest`），本机口 `18090` 免鉴权，应用侧零改动；frp 映射 `localPort 18091 → remotePort 18090`，公网地址不变。key 复用上游 8080 的 `.llama-api-key`（600 权限文件），轮换 = 改文件 + 重启。设计前提：frp 穿透到本机源恒 `127.0.0.1`，无法按来源区分，只能端口分离。回滚：`AUTH_PORTS=` 置空 + 注释 frpc 的 `port18090`。
 
+## 近期同步（2026-12-03 ~ 12-04）：重启层级、伪开关甄别、qwen4 边界与 H3 备选引擎
+
+两篇运行快照：`docs/2026-12-03-daily-report.md`、`docs/2026-12-04-daily-report.md`，加 `docs/10` 第十三节。
+
+### 一、先判重启层级，再读性能数字
+
+12-04 的 llama 进程变更真因是**系统级重启**（`uptime -s` / `who -b` = 12-03 06:58:54），llama 与 localrouter 自动恢复，不是服务单独重启。固定排障顺序：系统启动时间 → 进程 `lstart` → `/metrics` 起点。12-03 decode 75.83 t/s（进程重启后）与 12-04 decode 88.40 t/s（系统重启后）配置零变更，均不 declare 提升；MTP 接受率 68.89% / 87.39% 分属两个短窗，不判趋势。8081 身份同步订正：它是 `jev-local/router.py`，`/health` 返回 200，不是 404 失效端口。
+
+### 二、二手调优开关必须源码核验
+
+`GGML_VK_FA_QTOK_FOLD` 被二手源描述为 Vulkan FA 投机折叠开关；拉取上游 `ggml/src/ggml-vulkan/` 全部 8 个源/头文件与本机 fork 同目录逐一 grep，**零命中** → `[UNVERIFIED]`，禁止写入启动命令。同期 BasinKV 的 KV 稀疏卸载虽在 A100 上有 1.49× 一手数字，但依赖 `GGML_CUDA=ON` + CUDA graph / PCIe UVA，本机 Vulkan APU 不可套用。
+
+### 三、上游 b12969 的 qwen4 不等于本机模型可用
+
+`model: qwen4 (#33626)` 改动 9 个文件，**未触及 Vulkan 后端与量化类型**；本机 fork 的私有 ggml type 101（ROCmFP4）不受覆盖，离线 Flash-Next imatrix-v2 不会自动上线。累计落后 ≈2145 build，维持逐 PR cherry-pick、禁整包升级。b12930 的 #32957 面向 DSV4.1 / Inkling2，本机无收益；#33221（pool1d subgroup）与 issue #33326（RDNA3 NVFP4 MoE 权重滞留 CPU）也均不命中当前 Q5_K 配置。
+
+### 四、H3 备选引擎进入视野（未实测）
+
+`models/minimax-h3/README.md` 新增 h3-ncnn-vulkan 20261201 的一手 A/B：RX9060XT / RDNA4 上比 sd.cpp Vulkan 快 1.64×（T2VA）/ 1.81×（FL2VA rough0）。本机 gfx1151 APU 未安装、未实测，权重 128–206 GB，仅列 P1 候选；须暂停 llama 后单进程试跑，rough 3 不得用于成片。本轮已重建 `model/minimax-h3` 分支。
+
 ## 通用前置（必读）
 
 - `VK_ICD_FILENAMES` 必须指向真实存在的 ICD 文件，否则 Vulkan 枚举不到设备 → 静默退化 CPU 推理（速度掉 2 倍+ 且不报错）。

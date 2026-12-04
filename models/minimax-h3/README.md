@@ -61,3 +61,24 @@ sd.cpp 写 **AVI/MJPEG（视频）+ pcm_s16le 32 kHz 立体声（同容器）**�
 - 系统无 ffmpeg 时用 `imageio_ffmpeg` 自带静态二进制
 
 视频模型选型与内存池隔离详见 [`docs/06-video-pipeline.md`](../../docs/06-video-pipeline.md)。
+
+## 备选渲染引擎：h3-ncnn-vulkan（2026-12-04，P1 候选，未本机实测）
+
+`nihui/h3-ncnn-vulkan` release `20261201` README 给出**同 GPU 内直接 A/B**（【他人实测】，RX9060XT / RDNA4 独显，**非本机 gfx1151 APU**）：
+
+| 场景（832×480） | sd.cpp Vulkan 20261127 | h3-ncnn-vulkan 20261201 | 比值 |
+|---|---:|---:|---:|
+| T2VA 124 帧，第 2 步 s/it | 83.81 | 51.15 | **1.64×** |
+| FL2VA 56 帧，step s/it | 46.19 | 25.50（rough 0） | **1.81×** |
+| FL2VA rough 3（冻结 K/V 缓存） | — | 19.43 | 2.38×（可能改变运动与声音） |
+
+来源：<https://github.com/nihui/h3-ncnn-vulkan/readme>、<https://github.com/nihui/h3-ncnn-vulkan/releases/tag/20261201>。
+
+- 同为 Vulkan、无需 CUDA/PyTorch/Python，支持 LoRA 与权重流式加载；但 GPU 为 RDNA4 独显，本机为 RDNA3.5 APU，**不可直接外推速度**。
+- 权重规模：T2VA 约 128 GB，含 FL2VA + Ref2VA 约 206 GB；下载与落盘前先核对分区余量。
+- 本机未安装、未实测，**不进生产链路**。若做 A/B：经面板暂停 llama 后单进程试跑，同分辨率/帧数比 step s/it，记录 rough 模式对运动与声音的影响；**rough 3 不得用于成片**。
+- 现有 sd.cpp 配置零漂移：steps 12 / 800×448 横屏 / cfg 1.0 / 并发 1 / `need_gib=64`；B2 与 B8 两项漂移延续。
+
+---
+
+**许可**：CC0-1.0，公共领域贡献，无任何限制。
