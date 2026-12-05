@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# 许可：CC0-1.0，公共领域贡献，无任何限制。
+# Qwen4-35B-A3B-abliterated (SC117, UD-Q4_K_XL) 启动脚本
+#
+# 对外标识（--alias）：Qwen4-35B-A3B-abliterated-P1Q5dense
+#   /v1/models 的 id、WebUI、客户端 model 字段都用这个，不再暴露 gguf 文件路径。
+#   A/B 换回原 UD-Q4_K_XL 权重时自动切成 ...-UD-Q4_K_XL（见下方 ALIAS 派生）。
+#
+# 用法:
+#   ./start-qwen4-35b-a3b.sh            # 自动：有终端→后台，无终端(面板)→前台
+#   ./start-qwen4-35b-a3b.sh long       # 1M 单槽（默认档，模型原生训练长度）
+#   ./start-qwen4-35b-a3b.sh fast       # 1M + 关闭思考链
+#   ./start-qwen4-35b-a3b.sh mtp        # 1M + MTP 草稿（需 DRAFT 存在）
+#   ./start-qwen4-35b-a3b.sh fg         # 强制前台（MCSManager 用这个）
+#   ./start-qwen4-35b-a3b.sh check      # 只做环境自检
+#   ./start-qwen4-35b-a3b.sh stop|status
+#
+# 模型侧关键点（勿删）:
+#   1. arch = qwen4exp（2026-12-05 实测 gguf 头）：40 层主干 + 1 层 nextn，
+#      40 层中每 4 层一个 full attention（共 10 层），其余 30 层为 SSM 递归。
+#      embedding 2048，expert 256 取 8，词表 248320，训练上下文 1048576。
+#   2. **PLE n-gram 表是独立 sidecar**（-00002-of-00002.gguf，仅含 1 个张量
+#      per_layer_token_embd.weight，IQ4_NL，[128, 160003584] ≈ 10.7 GiB）。
+#      必须用 -mp 指定，它会隐含 --ngram-on-disk：表不入显存、不入 mmap，
+#      每个 ubatch 只 pread 命中的行。不传 -mp 会因缺少该张量而加载失败。
+#   3. abliteration 只改 L8–L33 的 78 个残差写投影（SC117 声明 834/912 张量
+#      字节一致），量化用 Unsloth 官方 imatrix（632 entries / 93 chunks）。
+#   4. --ngram-cache 默认 256 MiB；表 10.7 GiB，调大可提高命中率但吃 host RAM
+#      (GTT 池 30.47 GiB，别超过 4096)。
+#   5. MTP：主文件内已含 blk.40.nextn.*，但 fork 的 draft-mtp 实现要求独立的
+#      ctx_dft（common/speculative.cpp 里 GGML_ASSERT(ctx_dft)），因此 MTP 档
+#      必须另给 -md 的 draft GGUF（unsloth 的 mtp-Qwen4-35B-A3B-Q8_0.gguf，
+#      1.87 GiB）。abliteration 未触及 L40，原版 MTP 权重与本模型等价。
+#   6. mmproj 必须匹配主模型：本档用同仓 mmproj-BF16.gguf。
+
+set -euo pipefail
+
+BIN_DIR=/home/<user>/llama-qwen4exp-rocmfpx/build-vk4/bin
+BASE=/home/<user>/models/qwen4-35b-a3b-abliterated
+# P1（2026-12-05）：dense 层自量化 Q8_0 → Q5_K，expert 分层精度原样保留。
+# 每 token 必读 3163 → 2509 MB（−20.7%）；主干 24.72 → 24.07 GB。
+# 回滚：把下面两行换回 Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-0000{1,2}-of-00002.gguf
+MODEL=${MODEL:-$BASE/P1Q5dense-00001-of-00002.gguf}
+PLE=${PLE:-$BASE/P1Q5dense-00002-of-00002.gguf}
+# A/B 开关：/tmp/q4-model 第 1 行 = 主干路径，第 2 行 = PLE 路径。存在则覆盖上面的默认值。
+# 与 /tmp/q4-mode 同一套约定，结论固化后必须删除。
+if [[ -f /tmp/q4-model ]]; then
+    _m=$(sed -n '1p' /tmp/q4-model | tr -d '[:space:]')
+    _p=$(sed -n '2p' /tmp/q4-model | tr -d '[:space:]')
+    [[ -n $_m ]] && MODEL=$_m
+    [[ -n $_p ]] && PLE=$_p
+fi
+# 对外标识：/v1/models 的 id、WebUI 标题、客户端 model 字段全取这个值。
+# 由权重文件名派生，A/B 换模型时自动跟随；也可 ALIAS=xxx 直接覆盖。
+# 不改 GGUF 内部 general.name —— 重写 24 GB 文件收益为零，别名已足够。
+if [[ -z ${ALIAS:-} ]]; then
+    case "$(basename "$MODEL")" in
+        P1Q5dense*)                     ALIAS=Qwen4-35B-A3B-abliterated-P1Q5dense ;;
+        Qwen4-35B-A3B-abliterated-UD-*) ALIAS=Qwen4-35B-A3B-abliterated-UD-Q4_K_XL ;;
+        *)                              ALIAS=$(basename "$MODEL" .gguf) ;;
+    esac
+fi
+MMPROJ=$BASE/mmproj-BF16.gguf
+# 草稿模型：默认用自量化的 Q4_K_M（1.39 GiB / 5.90 BPW，output 与 experts 走 q4_K，
+# token_embd 保 Q8_0）。2026-12-05 三轮交替实测：Q8_0 中位 55.15、Q4_K_M 中位 57.13 t/s
+# （+3.6%），草稿接受率无实质差异（76–80%）。原始 Q8_0 保留在目录里可回滚。
+# 注意 Q3_K_M 反而更差（接受率 71.6%、56.75 t/s），别继续往下压。
+DRAFT=${DRAFT:-/home/<user>/models/qwen4-35b-a3b-abliterated/mtp-Qwen4-35B-A3B-Q4_K_M.gguf}
+PORT=${PORT:-8080}
+SUFFIX=$(id -u)
+LOG=/tmp/qwen4-35b-a3b-server-$SUFFIX.log
+PIDFILE=/tmp/qwen4-35b-a3b-server-$SUFFIX.pid
+MODE=${1:-auto}
+
+# 档位覆盖：面板 startCommand 里档位是写死的，而 daemon 不热加载配置（改文件无效），
+# 做 A/B 实验时不想为此重启 daemon（会连带把另外 8 个实例变脱管）。
+# 约定与已有的 /tmp/prompt_buf_off 一致：往 /tmp/q4-mode 写一个档位名即可。
+[[ -f /tmp/q4-mode ]] && MODE=$(head -n1 /tmp/q4-mode | tr -d '[:space:]')
+# 同理，草稿长度实验也走文件开关（/tmp/q4-nmax 写 1 / 2 / 3）。
+[[ -f /tmp/q4-nmax ]] && SPEC_N_MAX=$(head -n1 /tmp/q4-nmax | tr -d '[:space:]')
+
+# root 经 systemd/面板启动时拿不到 PAM 注入的环境，ICD 必须自己兜住，
+# 否则 Vulkan 枚举不到设备 → 静默退化成 CPU 推理（不报错，速度掉一半以上）。
+if [[ -z ${VK_ICD_FILENAMES:-} && -f /usr/share/vulkan/icd.d/radeon_icd.json ]]; then
+    export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json
+    export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json
+fi
+
+# gfx1151（RDNA3.5）原生 Wave32，但 RADV 默认给 dense tile 下发 Wave64。
+# 2026-12-05 实测（-c 8192 / 无 MTP / 单实例，5 样本中位）：
+#   关 43.00 → =1 43.73 → =2 44.41 t/s（+3.3%）。=2 额外重 tile 浮点 tile。
+# GGML_VK_FORCE_MMVQ 实测 -2.5%（41.91），不要开。
+# GGML_VK_MMID_F16B（MoE mul_mat_id 半精度 B）源码默认已开，+6.9% prefill，勿覆盖。
+# GGML_VK_DENSE_WAVE32：源码 4930 行，RDNA3 WMMA 原生 wave32，但 retile 只改 WARP/WM/WN，
+# 不重算 coopmat tile 配置。2026-12-05 实测 =2 会导致输出退化（重复循环）→ 禁用。
+# 默认 0；实验值用 /tmp/q4-wave32 覆盖（单行数字）。
+export GGML_VK_DENSE_WAVE32=${GGML_VK_DENSE_WAVE32:-0}
+if [[ -f /tmp/q4-wave32 ]]; then
+    _w=$(head -n1 /tmp/q4-wave32 | tr -d '[:space:]')
+    [[ -n $_w ]] && export GGML_VK_DENSE_WAVE32=$_w
+fi
+
+port_busy() { ss -ltn 2>/dev/null | grep -q ":$PORT "; }
+
+do_stop() {
+    local pids; pids=$(pgrep -x llama-server 2>/dev/null || true)
+    if [[ -n $pids ]]; then
+        kill $pids 2>/dev/null && echo "已停止 PID: $pids" || {
+            echo "[ERROR] 无权停止 $pids -> sudo kill $pids"; return 1; }
+        rm -f "$PIDFILE"; return
+    fi
+    echo "没有运行中的 llama-server"
+}
+
+do_status() {
+    local pids; pids=$(pgrep -x llama-server 2>/dev/null || true)
+    [[ -n $pids ]] && echo "运行中 PID: $pids" || echo "未运行"
+    command -v rocm-smi >/dev/null && rocm-smi --showmeminfo vram < /dev/null 2>/dev/null | grep "Used"
+    [[ -f $LOG ]] && tail -n 5 "$LOG"
+    return 0
+}
+
+case "$MODE" in
+    stop)   do_stop; exit 0 ;;
+    status) do_status; exit 0 ;;
+    check)  : ;;
+    fg|long|fast|multi|mtp|nomtp|plevram|mtpvram|auto|bg) : ;;
+    *)      echo "[ERROR] 未知模式 '$MODE' -> long|fast|multi|mtp|nomtp|plevram|mtpvram|fg|bg|stop|status|check"; exit 1 ;;
+esac
+
+# ---- 环境自检 ----
+[[ -x $BIN_DIR/llama-server ]] || { echo "[ERROR] 二进制不存在: $BIN_DIR/llama-server"; exit 1; }
+[[ -f $MODEL ]] || { echo "[ERROR] 主模型缺失: $MODEL"; exit 1; }
+[[ -f $PLE   ]] || { echo "[ERROR] PLE sidecar 缺失: $PLE"; exit 1; }
+[[ -f $MMPROJ ]] || { echo "[WARN] mmproj 缺失: $MMPROJ（视觉不可用，文本不受影响）"; MMPROJ=""; }
+if port_busy; then
+    echo "[ERROR] 端口 $PORT 已被占用"; ss -ltnp 2>/dev/null | grep ":$PORT " || true; exit 1
+fi
+echo "[OK] 自检通过：arch=qwen4exp，PLE sidecar 就绪，端口 $PORT 空闲，ICD=${VK_ICD_FILENAMES:-未设置}"
+[[ $MODE == check ]] && exit 0
+
+# ---- 参数档 ----
+# 上下文长度：模型原生 context_length = 1048576（GGUF 元数据实测），1M 不需 YaRN/RoPE 缩放。
+# KV 预算（q8_0，head_count_kv=2 × key/value_length=256 × 10 层 full attention）：
+#   = 10880 B/token → 262144 时 2.66 GiB；1048576 时 10.63 GiB；净增 7.97 GiB。
+# 显存合计（1M 档）：主干 24.07 GB + mmproj 0.86 + KV 11.41 + compute ≈0.6 ≈ 37 GB(GiB 口径 34.5)。
+# 实测 262K 时 VRAM 41.6 GB，1M 预计 50.2 GB，96 GiB carve-out 余量约 53 GB。
+# PLE 表 10.73 GiB 走磁盘，0 GiB 显存。
+# 回退到 262K：CTX_LEN=262144 环境变量即可，不改文件。
+CTX_LEN=${CTX_LEN:-1048576}
+case "$MODE" in
+    multi) CTX_ARGS=(-c 65536 -np 2 -b 2048 -ub 1024) ;;
+    # ub 1024 维持：2026-12-05 实测 ub2048 prefill 仅 +1.4% 却多占 4.8 GB，已否决。
+    *)     CTX_ARGS=(-c "$CTX_LEN" -np 1 -b 4096 -ub "${UB:-1024}") ;;
+esac
+
+case "$MODE" in
+    fast) REASONING=(--reasoning off) ;;
+    *)    REASONING=() ;;
+esac
+
+# 对照档：PLE 表整个进显存（+11.5 GiB），用来量磁盘随机读对 prefill 的影响
+case "$MODE" in
+    plevram|mtpvram) PLE_ON_DISK=0 ;;
+esac
+
+# PLE 表：-mp 隐含 --ngram-on-disk（表不入显存，每个 ubatch 只 pread 命中的行）
+# 2026-12-05 实测 on-disk 与「整表进显存」的 prefill 完全一致（832 vs 827 t/s @10.4K），
+# 说明磁盘随机读不是瓶颈，故保持 on-disk 省显存。PLE_ON_DISK=0 的对照档保留仅供复测。
+PLE_ARGS=()
+if [[ ${PLE_ON_DISK:-1} == 1 ]]; then
+    PLE_ARGS=(-mp "$PLE" --ngram-cache "${NGRAM_CACHE_MB:-256}" --ngram-io-threads "${NGRAM_IO_THREADS:-64}")
+fi
+
+# MTP 默认开（2026-12-05 实测 n=1 最优：43.76 -> 55.15 t/s，+26%）；
+# 需要裸对照时用 nomtp 档。面板 startCommand 写的是 long，所以默认必须带 MTP，
+# 否则每次都得改面板配置（daemon 不热加载）。
+ENABLE_MTP=${ENABLE_MTP:-1}
+case "$MODE" in
+    nomtp|nomtpvram) ENABLE_MTP=0 ;;
+esac
+
+DRAFT_ARGS=()
+if [[ $ENABLE_MTP == 1 ]]; then
+    [[ -f $DRAFT ]] || { echo "[ERROR] MTP 档需要 draft 文件: $DRAFT"; exit 1; }
+    DRAFT_ARGS+=(-md "$DRAFT" --spec-type draft-mtp --spec-draft-n-max "${SPEC_N_MAX:-1}")
+    # 实验开关：/tmp/q4-spec 每行一个额外参数，原样追加到草稿参数后。
+    # 调参期用，跑正式结论前必须清掉（否则残留会影响基线）。
+    if [[ -f /tmp/q4-spec ]]; then
+        while IFS= read -r _line; do
+            [[ -n ${_line// /} ]] && DRAFT_ARGS+=($_line)
+        done < /tmp/q4-spec
+    fi
+    echo "[INFO] MTP 已启用：draft=$(basename "$DRAFT")，n-max=${SPEC_N_MAX:-1}，额外=${DRAFT_ARGS[*]:4}"
+fi
+
+# GPU 频率：auto 档只跑约 1 GHz；high 档 decode +3~5%。
+# rocm-smi 在本机可能触发 sudo 密码提示，非交互环境会卡住 →
+# 加 < /dev/null 让它拿不到 tty 直接失败（而非阻塞），失败静默跳过。
+if command -v rocm-smi >/dev/null 2>&1; then
+    rocm-smi --setperflevel high < /dev/null >/dev/null 2>&1 || true
+fi
+
+# prompt/checkpoint 落 carve-out 开关（沿用 11-09 改造）：存在标记文件时强制回 CPU 堆。
+if [[ -f /tmp/prompt_buf_off ]]; then
+    export PROMPT_BUF_ON_GPU=0
+fi
+
+# prompt cache 与 checkpoint 在 1M 下必须缩容（2026-12-06 核算）：
+#   --cache-ram 16384 MiB 是 262K 时代设定（单条全量 KV 仅 2.66 GiB，可放 6 条）。
+#   1M 时单条全量 KV 已 10.63 GiB，host 侧 available 仅约 9 GiB → 保留 16 GiB 上限会挤爆
+#   GTT 池（全局 OOM 阈值 avail 494 MiB）。改 4096 MiB：长 prompt 直接跳过缓存，不 OOM。
+#   --ctx-checkpoints 同理：每个 checkpoint 存该 seq 到当前 pos 的完整 KV（PARTIAL_ONLY），
+#   1M 下最坏单个 10.6 GiB。16 个 → 必然爆。降为 4，MTP 回放只需最近 1–2 个。
+CTX_CACHE_RAM=${CTX_CACHE_RAM:-4096}
+CTX_CHECKPOINTS=${CTX_CHECKPOINTS:-4}
+TUNING=(
+    -ctk q8_0 -ctv q8_0
+    --context-shift
+    --cache-idle-slots -cms 8192
+    --cache-ram "$CTX_CACHE_RAM"
+    --ctx-checkpoints "$CTX_CHECKPOINTS"
+)
+
+CMD=(
+    "$BIN_DIR/llama-server"
+    -m "$MODEL" "${PLE_ARGS[@]}" "${DRAFT_ARGS[@]}"
+    -ngl 999 "${CTX_ARGS[@]}" --alias "$ALIAS"
+)
+[[ -n $MMPROJ ]] && CMD+=(--mmproj "$MMPROJ")
+
+UI_PATH=${UI_PATH-/home/<user>/llama-ui-zh}
+[[ -n $UI_PATH && -d $UI_PATH ]] && CMD+=(--path "$UI_PATH")
+
+CMD+=( "${TUNING[@]}" "${REASONING[@]}" --metrics --host 0.0.0.0 --port "$PORT" )
+
+API_KEY_FILE=${API_KEY_FILE-/home/<user>/.llama-api-key}
+if [[ -f $API_KEY_FILE ]]; then
+    CMD+=(--api-key-file "$API_KEY_FILE")
+else
+    echo "[WARN] 未找到密钥文件 $API_KEY_FILE → 无鉴权启动（公网暴露风险）"
+fi
+
+# ---- 前台还是后台 ----
+# 面板 / 守护进程下没有 tty：此时必须 exec 前台，否则脚本 setsid 后台后立即退出，
+# 面板会判定"进程已退出"并无限重启（2026-12-05 实测踩到，日志刷满 autoRestart）。
+FOREGROUND=0
+case "$MODE" in
+    fg) FOREGROUND=1 ;;
+    bg) FOREGROUND=0 ;;
+    *)  if [[ -n ${FORCE_BG:-} ]]; then FOREGROUND=0; else [[ -t 0 ]] || FOREGROUND=1; fi ;;
+esac
+
+if (( FOREGROUND )); then
+    # 面板下 stdout 是管道：一旦面板侧读端关闭，llama-server 写日志会吃 SIGPIPE 静默退出。
+    # 这里直接重定向到独立日志文件（行缓冲），面板只看退出码，排查看文件。
+    exec >>"$LOG" 2>&1
+    echo "[INFO] 前台模式，加载约 15~30 秒（含 PLE 表按需读取）；日志 $LOG"
+    exec stdbuf -oL -eL "${CMD[@]}"
+else
+    cd "$BIN_DIR"
+    setsid nohup "${CMD[@]}" > "$LOG" 2>&1 &
+    echo $! > "$PIDFILE"
+    disown
+    echo "已启动 PID $(cat "$PIDFILE")，模式=$MODE，日志 $LOG"
+fi

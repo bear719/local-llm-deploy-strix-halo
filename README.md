@@ -7,16 +7,17 @@
 > 全部内容以 **CC0-1.0** 公共领域贡献发布，无任何使用限制。
 > 后端：llama.cpp fork 分支 `vulkan/qwen4exp-rocmfpx`（Vulkan）。上游 master 不识别本项目用到的私有量化类型（ggml type 101/104）。
 
-## 四个模型 / 四条分支
+## 五个模型 / 五条分支
 
 | 模型 | 分支（点击直达） | 类型 | 显存 | decode | 主要用途 |
 |---|---|---|---|---|---|
 | **Qwen3.6-35B-A3B** | [`model/qwen3.6-35b-a3b`](https://github.com/bear719/local-llm-deploy-strix-halo/tree/model/qwen3.6-35b-a3b) | MoE 35B / 激活 3B | 23.4 GB(Q4_K_P) / 28 GB(Q5_K_P) | **83–92 t/s** | 主力对话、长思考、多模态（mmproj） |
+| **Qwen4-35B-A3B-abliterated** | [`model/qwen4-35b-a3b`](https://github.com/bear719/local-llm-deploy-strix-halo/tree/model/qwen4-35b-a3b) | MoE 35B / 去审核 + P1 dense 自量化 | 24.07 GB 主干 + 11.52 GB PLE | **64.58 t/s**（P1, 262K） | 去审核对话、自量化审核、长上下文（1M） |
 | **Qwen3.8-27B** | [`model/qwen3.8-27b`](https://github.com/bear719/local-llm-deploy-strix-halo/tree/model/qwen3.8-27b) | dense 27B | 4bit 量化 | 22.4 t/s | dense 基座 / 低显存备选 |
 | **Qwen3.8-Flash-Next** | [`model/qwen3.8-flash-next`](https://github.com/bear719/local-llm-deploy-strix-halo/tree/model/qwen3.8-flash-next) | dense 27B + PLE n-gram 表 | ~86–90 GB | 32–40 t/s | imatrix-v2 / n-gram 加速 |
 | **MiniMax-H3** | [`model/minimax-h3`](https://github.com/bear719/local-llm-deploy-strix-halo/tree/model/minimax-h3) | 视频+立体声联合生成 | 40.85 GB 权重 / 峰值 75 GB | 56 帧 @ 8 步 + LoRA ≈ 356 s | 文生视频（含音轨） |
 
-`main` 分支保留**合并视图**（四个模型目录 + docs + tools），便于整体检索；各 `model/*` 分支只放该模型的完整资料，便于聚焦。
+`main` 分支保留**合并视图**（五个模型目录 + docs + tools），便于整体检索；各 `model/*` 分支只放该模型的完整资料，便于聚焦。
 
 - **Qwen3.8-27B 与 Qwen3.8-Flash-Next 的关系**：同一 27B dense 基座的两个部署变体。前者是基础 ROCmFP4 量化（22.4 t/s），后者叠加 imatrix-v2 + 22.4 GB PLE n-gram 表并启用 `--ngram-on-disk`（32–40 t/s）。当前主力是 Flash-Next。
 
@@ -70,6 +71,7 @@
 │   └── 2026-11-*.md                     # 每日增量专题与运行快照，见「近期同步」
 ├── models/
 │   ├── qwen3.6-35b-a3b-moe/             # start.sh + benchmarks + legacy-params
+│   ├── qwen4-35b-a3b/                   # ★ P1Q5dense 自量化审核 + 部署 + 实测
 │   ├── qwen3.8-27b/                     # 基座说明 + 调优结论
 │   ├── qwen3.8-flash-next-imatrix-v2/   # start.sh + ngram-on-disk + benchmarks
 │   └── minimax-h3/                      # start.sh + 组件与实测
@@ -471,6 +473,15 @@ Strix Halo Vulkan pp 修复后 vs ROCm（kblip，他人实测）：16k 633/346�
 ### 四、docproxy 双端口鉴权（公网重开且不裸奔）
 
 `tools/docproxy/` 更新：`AUTH_PORTS`（默认 `18091`）列出的端口强制 Bearer / `x-api-key`（`hmac.compare_digest`），本机口 `18090` 免鉴权，应用侧零改动；frp 映射 `localPort 18091 → remotePort 18090`，公网地址不变。key 复用上游 8080 的 `.llama-api-key`（600 权限文件），轮换 = 改文件 + 重启。设计前提：frp 穿透到本机源恒 `127.0.0.1`，无法按来源区分，只能端口分离。回滚：`AUTH_PORTS=` 置空 + 注释 frpc 的 `port18090`。
+
+## 新分支（2026-12-06）：`model/qwen4-35b-a3b`
+
+与 `model/qwen3.6-35b-a3b`、`model/qwen3.8-flash-next` 同级，紧跟 Qwen3.6 之后。收录 SC117 去审核权重的部署与 **P1Q5dense 自量化审核**：
+
+- **结论**：有条件通过。每 token 必读 3163 → 2509 MB（−20.7%），decode 57.61 → 64.58 t/s（+12.1%），prefill 824 @10.4K（噪声内），质量 3/3 正常；1M 档仅有质量探针，未做同条件 A/B。
+- **口径纠正**：Qwen4 慢于 Qwen3.6 的真因是每 token 读取 1.29×（dense 用满高位宽），不是「30 层 SSM 串行」；`GGML_VK_DENSE_WAVE32` 的 +13.5% 是数值错误，已作废、必须保持 0。
+- **部署要点**：fork 需适配 5 处张量布局；面板重启必须等旧进程退净；草稿量化 Q4_K_M 是唯一有效杠杆；PLE on-disk 不损失 prefill。
+- 入口：`models/qwen4-35b-a3b/README.md`；审核报告 / 部署说明 / 基准结果 / 脱敏启动脚本同目录。
 
 ## 近期同步（2026-12-03 ~ 12-04）：重启层级、伪开关甄别、qwen4 边界与 H3 备选引擎
 
