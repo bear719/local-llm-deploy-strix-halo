@@ -46,7 +46,7 @@ llama-quantize --allow-requantize --keep-split \
 
 | 档位 | 含义 |
 |---|---|
-| `long`（默认） | 1048576 ctx、单槽、MTP n=1、PLE on-disk、mmproj、api-key |
+| `long`（默认） | **524288 ctx**（12-06 晚定策）、单槽、MTP n=1、PLE on-disk、mmproj、api-key；需 1M 时临时 `echo 1048576 > /tmp/q4-ctx` |
 | `fast` | long + `--reasoning off` |
 | `multi` | 65536 ctx / `np=2` |
 | `nomtp` | 无 MTP 裸对照 |
@@ -57,17 +57,20 @@ llama-quantize --allow-requantize --keep-split \
 
 **必须经 MCSManager 面板启动，禁止裸跑二进制。** 面板 daemon 不热加载实例配置，改档位靠脚本内开关而非改面板 startCommand。现役 startCommand 形如 `env .../start-qwen4-35b-a3b.sh long`。
 
-## 四、上下文从 262K 改到 1M 的配套改动
+## 四、上下文档位与缓存预算（12-07 订正）
 
-模型 GGUF 元数据 `context_length=1048576`，1M 不需 YaRN/RoPE 缩放。脚本 12-06 默认值改为 1M 后，缓存预算必须同步缩容：
+模型 GGUF 元数据 `context_length=1048576`，1M 不需 YaRN/RoPE 缩放；**现役默认 512K**（12-06 定策：decode 58.9 仅比 262K 慢 1.1%、比 1M 快 3.8%，显存 47%）。缓存预算随档位同步调整：
 
-| 项 | 262K 时代 | 1M 时代 | 原因 |
-|---|---:|---:|---|
-| `--cache-ram` | 16384 MiB | **4096 MiB** | 单条全量 KV 从 2.66 → 10.63 GiB；host available 仅约 9 GiB，保留 16 GiB 上限会挤爆 GTT（全局 OOM 阈值 avail 494 MiB） |
-| `--ctx-checkpoints` | 16 | **4** | 每 checkpoint 存该 seq 到当前位置的完整 KV；1M 下单个最坏 10.6 GiB |
-| `-ub` | 1024 | 1024 | `ub2048` prefill 仅 +1.4% 却多占 4.8 GB，已否决 |
+| 项 | 262K | **512K（现役）** | 1M |
+|---|---:|---:|---:|
+| `--cache-ram` | 16384 MiB | **8192 MiB** | 4096 MiB |
+| `--ctx-checkpoints` | 16 | **1** | 4 |
+| `-ub` | 1024 | 1024 | 1024 |
+| 实测 VRAM | 35.27 GiB | **48.89 GiB**（12-07） | 68.17 GiB（12-06 差分）/ 49.90 GiB（早期实例） |
 
-KV 精度维持 `-ctk/-ctv q8_0`：10 层 full attention、head_count_kv=2、key/value_length=256 → **10880 B/token**，262K 为 2.66 GiB，1M 为 10.63 GiB。当前 1M 实例实测 VRAM **49.90 GiB / 96 GiB**，与脚本估算的约 50.2 GB 一致。
+**★ KV 尺寸订正（12-06 verbose 实测）**：attention KV `-ctk/-ctv q8_0` @1M = `4080 MiB (1048576 cells, 10 layers), K 1360 MiB + V 2720 MiB`，即 **4080 B/token**（262K 1.02 GiB / 512K 2.04 GiB）。QSA **indexer KV 另占 10880 MiB**，属独立索引表，不是每 token 字节数。旧文「10880 B/token」作废。
+
+单项差分（12-06 同一权重只改一个变量）：ctx 每档 +11~12 GiB（非纯 KV），MTP 整套 7.5 GiB，checkpoint 1.96 GiB，`--fit` 0 GiB。账面 verbose 明细加总仅覆盖 43%，缺口归 RADV descriptor/shader/对齐，**不能用 `mem_info_vram_used` 反推权重驻留**。上下文由 1M 缩到 512K 而 VRAM 41.73→48.89 GiB 反升，主因是 `--cache-ram` 与 `--ctx-checkpoints` 的预分配差异。
 
 ## 五、四个必踩坑
 
@@ -84,6 +87,19 @@ KV 精度维持 `-ctk/-ctv q8_0`：10 层 full attention、head_count_kv=2、key
 4. 状态核对：`--spec-type draft-mtp` 以 `ps` + `/metrics` 非零计数为准；`/props.speculative.types` 恒 `none`，不可信。
 
 **禁用 `GGML_VK_DENSE_WAVE32`**（保持 0）：本 fork 的 `retile()` 未同步 coopmat tile 配置，`=1`/`=2` 均产生数值错误与虚高速度。正确实现见 clowdertech `891cfff9ae`；上游 `674831a` 实测仅 MoE prefill 有收益，故默认关。要 Wave32 收益须走 Gufo 原生 HIP 路线。
+
+**同时禁用伪开关 `GGML_VK_FA_QTOK_FOLD`（12-05 核验）**：二手资料称它是 #30190 的开关；合入提交中的真实变量名是 `GGML_VK_FA_QTOK_FOLD_DISABLE`（默认开启，变量存在即关闭），本机 fork 全树零命中。禁止写入启动命令。
+
+## 六之二、思考链关闭方式（12-07 实测矩阵）
+
+| 请求体 | 结果 |
+|---|---|
+| 仅 `messages` | 200，但 `content=''`，正文在 `reasoning_content` |
+| `{"reasoning_effort":"off"}` 单传 | **500**：`Conflicting thinking settings: enable_thinking=true with reasoning_effort=off` |
+| `{"chat_template_kwargs":{"enable_thinking":false}}` | **200**，`content` 正常、`reasoning_content=None` ✅ |
+| 两者都传 | 200，`content` 正常 ✅ |
+
+经 18090 代理的请求由代理注入 `enable_thinking=false` 并同步弹出 `reasoning_effort`；直连 8080 必须显式注入。启动参数 `--reasoning off` 亦可。**禁止把 `reasoning_effort=off` 单传写进客户端配置。**
 
 ## 七、回滚
 

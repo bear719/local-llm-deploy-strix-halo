@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# 许可：CC0-1.0，公共领域贡献，无任何限制。
 # -*- coding: utf-8 -*-
 """
 长上下文 KV 量化对比测试
@@ -7,6 +8,7 @@
 用法：python3 bench-longctx.py <端口> [填充token数] [轮数]
 """
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -14,6 +16,19 @@ import urllib.request
 PORT = sys.argv[1] if len(sys.argv) > 1 else "8080"
 FILL = int(sys.argv[2]) if len(sys.argv) > 2 else 32768
 ROUNDS = int(sys.argv[3]) if len(sys.argv) > 3 else 3
+
+# 8080 自 2026-11-23 起要求鉴权（--api-key-file），不带 Authorization 会全部 401。
+def _load_key():
+    path = os.environ.get("LLAMA_API_KEY_FILE", "/home/<user>/.llama-api-key")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+API_KEY = _load_key()
+AUTH = {"Authorization": "Bearer " + API_KEY} if API_KEY else {}
 
 # 用可预测的散文填充，避免被 tokenizer 过度压缩
 SENTENCE = ("在消化科的临床工作中，内镜治疗后的食管胃底静脉曲张管理需要综合评估患者的"
@@ -34,7 +49,7 @@ def run_once(tag):
     req = urllib.request.Request(
         f"http://127.0.0.1:{PORT}/v1/chat/completions",
         data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
+        headers=dict({"Content-Type": "application/json"}, **AUTH),
     )
     t0 = time.time()
     with urllib.request.urlopen(req, timeout=900) as resp:

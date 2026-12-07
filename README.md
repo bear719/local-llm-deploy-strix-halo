@@ -12,7 +12,7 @@
 | 模型 | 分支（点击直达） | 类型 | 显存 | decode | 主要用途 |
 |---|---|---|---|---|---|
 | **Qwen3.6-35B-A3B** | [`model/qwen3.6-35b-a3b`](https://github.com/bear719/local-llm-deploy-strix-halo/tree/model/qwen3.6-35b-a3b) | MoE 35B / 激活 3B | 23.4 GB(Q4_K_P) / 28 GB(Q5_K_P) | **83–92 t/s** | 主力对话、长思考、多模态（mmproj） |
-| **Qwen4-35B-A3B-abliterated** | [`model/qwen4-35b-a3b`](https://github.com/bear719/local-llm-deploy-strix-halo/tree/model/qwen4-35b-a3b) | MoE 35B / 去审核 + P1 dense 自量化 | 24.07 GB 主干 + 11.52 GB PLE | **64.58 t/s**（P1, 262K） | 去审核对话、自量化审核、长上下文（1M） |
+| **Qwen4-35B-A3B-abliterated** | [`model/qwen4-35b-a3b`](https://github.com/bear719/local-llm-deploy-strix-halo/tree/model/qwen4-35b-a3b) | MoE 35B / 去审核 + P1 dense 自量化 | 24.07 GB 主干 + 11.52 GB PLE | **64.58 t/s**（P1, 262K）｜58.9 @512K | 去审核对话、自量化审核、长上下文（现役 512K，原生 1M） |
 | **Qwen3.8-27B** | [`model/qwen3.8-27b`](https://github.com/bear719/local-llm-deploy-strix-halo/tree/model/qwen3.8-27b) | dense 27B | 4bit 量化 | 22.4 t/s | dense 基座 / 低显存备选 |
 | **Qwen3.8-Flash-Next** | [`model/qwen3.8-flash-next`](https://github.com/bear719/local-llm-deploy-strix-halo/tree/model/qwen3.8-flash-next) | dense 27B + PLE n-gram 表 | ~86–90 GB | 32–40 t/s | imatrix-v2 / n-gram 加速 |
 | **MiniMax-H3** | [`model/minimax-h3`](https://github.com/bear719/local-llm-deploy-strix-halo/tree/model/minimax-h3) | 视频+立体声联合生成 | 40.85 GB 权重 / 峰值 75 GB | 56 帧 @ 8 步 + LoRA ≈ 356 s | 文生视频（含音轨） |
@@ -68,6 +68,9 @@
 │   ├── 2026-11-30-daily-report.md       # JSON escaping 只影响 ngram-mod、AMD 周度基准 P0 核验
 │   ├── 2026-12-01-daily-report.md       # prefill 基线闭合 pp4096 1463.91、#32224 HIP 限定、A1 改判
 │   ├── 2026-12-02-daily-report.md       # b12904/#32528 int8 MMQ 未落地、H3 时长成本杠杆
+│   ├── 2026-12-05-daily-report.md       # QTOK_FOLD 伪开关证伪、MTP 四源交叉、渲染串行
+│   ├── 2026-12-06-daily-report.md       # 主力换 Qwen4 P1Q5dense、1M 原生、--help 一手核验
+│   ├── 2026-12-07-daily-report.md       # 512K 定策、思考链字段实测矩阵、显存反常增长
 │   └── 2026-11-*.md                     # 每日增量专题与运行快照，见「近期同步」
 ├── models/
 │   ├── qwen3.6-35b-a3b-moe/             # start.sh + benchmarks + legacy-params
@@ -98,6 +101,12 @@
 │   ├── gguf_probe.py                    # 判定 PLE 布局后再定参数
 │   ├── bench-*.py  spec-grid*.sh        # 测速与投机解码网格
 │   ├── bench-ab.py                      # 交错 A/B 压测（uuid 避缓存 + 中位数）
+│   ├── bench-server.py  bench-concurrent.py  bench-longctx.py # 服务端 / 并发 / 长上下文压测
+│   ├── quality-probe.py                 # ★ 数值退化探针（8 字符片段 rep≥3 判退化）
+│   ├── acc-by-type.py  acc-by-sampling.py # 接受率按任务类型 / 采样参数归因
+│   ├── gguf-bpw.py                      # GGUF 每 token 必读字节静态解剖
+│   ├── intel-longctx.py  intel-probe.py # 长上下文智力与速度 / 医学陷阱题验证
+│   ├── q4-restart.py  rename-instance.py  mcsm-api-update-instance.py # 面板托管运维三件套
 │   ├── bench-ledger.py                  # ★ A/B 六属性 + 指纹保鲜台账（指纹变则旧结论 STALE）
 │   ├── test-npu.py  test-sampling.py    # NPU 与采样验证
 │   ├── analyze_prompt_dump.py           # 请求快照分析：稳定公共前缀 token 数与预加载判定
@@ -502,6 +511,19 @@ Strix Halo Vulkan pp 修复后 vs ROCm（kblip，他人实测）：16k 633/346�
 ### 四、H3 备选引擎进入视野（未实测）
 
 `models/minimax-h3/README.md` 新增 h3-ncnn-vulkan 20261201 的一手 A/B：RX9060XT / RDNA4 上比 sd.cpp Vulkan 快 1.64×（T2VA）/ 1.81×（FL2VA rough0）。本机 gfx1151 APU 未安装、未实测，权重 128–206 GB，仅列 P1 候选；须暂停 llama 后单进程试跑，rough 3 不得用于成片。本轮已重建 `model/minimax-h3` 分支。
+
+## 近期同步（2026-12-05 ~ 12-07）：主力换型与判据订正
+
+本批 17 个源文件，落在 `docs/`（3 篇日报 + 基线订正）、`tools/`（14 个压测/质量/运维脚本）、`models/qwen4-35b-a3b/`（现役启动脚本 + 原始实测记录）。
+
+1. **主力模型换型**：Qwen3.6-35B-A3B-Q5_K_P → `Qwen4-35B-A3B-abliterated-P1Q5dense`。56.38B 参数（35B 主干 + 20B PLE + 2B MTP）、33.14 GiB、1M 原生上下文、**现役默认 512K**。`docs/10` 的 Qwen3.6 期 decode / prefill 基线整体标记为历史，不再与新模型直接比较。
+2. **KV 尺寸订正**：attention KV 实为 **4080 B/token**（1M = 4080 MiB，K1360 + V2720），indexer KV 另 10880 MiB。旧「10880 B/token」作废；512K `--cache-ram` 8192、`--ctx-checkpoints` 1。上下文减半而显存 41.73→48.89 GiB 反升，归因缓存预分配而非 KV。
+3. **伪开关证伪**：二手传播的 `GGML_VK_FA_QTOK_FOLD=1` 不存在；合入提交中的真实变量是 `..._DISABLE`。规则：环境变量进入启动命令前须上游 + fork 双端 grep 符号名。
+4. **思考链关闭方式定案**：Qwen4 把正文写入 `reasoning_content`；单传 `reasoning_effort=off` 实测 **500**，正解 `chat_template_kwargs.enable_thinking=false`。经 18090 代理自动注入，直连 8080 必须显式注入。
+5. **质量纪律工具化**：新增 `quality-probe.py`（8 字符片段 rep≥3 判退化）、`acc-by-type.py` / `acc-by-sampling.py`（接受率归因）、`bench-concurrent.py` / `bench-longctx.py`（并发与长上下文压测）、`gguf-bpw.py`（每 token 必读字节）以及面板托管运维三件套 `q4-restart.py` / `rename-instance.py` / `mcsm-api-update-instance.py`。
+6. **H3 补录**：社区 A/B 显示时长杠杆（5→10 秒 **4.82×**）大于分辨率，`--rough-mode 3` 可能改变运动与声音，不得用于成片。详见 `models/minimax-h3/README.md`。
+
+本轮重建 `model/qwen4-35b-a3b` 与 `model/minimax-h3` 两条分支；`drama/*` 无源变更，未动。
 
 ## 通用前置（必读）
 

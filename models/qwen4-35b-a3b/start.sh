@@ -55,9 +55,12 @@ fi
 # 不改 GGUF 内部 general.name —— 重写 24 GB 文件收益为零，别名已足够。
 if [[ -z ${ALIAS:-} ]]; then
     case "$(basename "$MODEL")" in
-        P1Q5dense*)                     ALIAS=Qwen4-35B-A3B-abliterated-P1Q5dense ;;
-        Qwen4-35B-A3B-abliterated-UD-*) ALIAS=Qwen4-35B-A3B-abliterated-UD-Q4_K_XL ;;
-        *)                              ALIAS=$(basename "$MODEL" .gguf) ;;
+        P1Q5dense*)                            ALIAS=Qwen4-35B-A3B-abliterated-P1Q5dense ;;
+        Qwen4-35B-A3B-abliterated-UD-Q4_K_M-*) ALIAS=Qwen4-35B-A3B-abliterated-UD-Q4_K_M ;;
+        Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-*) ALIAS=Qwen4-35B-A3B-abliterated-UD-Q4_K_XL ;;
+        Qwen4-35B-A3B-abliterated-UD-*)        ALIAS=$(basename "$MODEL" .gguf | sed -E 's/-0000[0-9]-of-0000[0-9]$//') ;;
+        Qwen4-35B-A3B-Uncensored.Q4*)          ALIAS=Qwen4-35B-A3B-Uncensored-Q4_K_M ;;
+        *)                                     ALIAS=$(basename "$MODEL" .gguf | sed -E 's/-0000[0-9]-of-0000[0-9]$//') ;;
     esac
 fi
 MMPROJ=$BASE/mmproj-BF16.gguf
@@ -131,27 +134,42 @@ esac
 # ---- 环境自检 ----
 [[ -x $BIN_DIR/llama-server ]] || { echo "[ERROR] 二进制不存在: $BIN_DIR/llama-server"; exit 1; }
 [[ -f $MODEL ]] || { echo "[ERROR] 主模型缺失: $MODEL"; exit 1; }
-[[ -f $PLE   ]] || { echo "[ERROR] PLE sidecar 缺失: $PLE"; exit 1; }
+# PLE=none：per_layer_token_embd 内嵌在主文件里（mradermacher 静态量化的单文件格式），
+# 此时不传 -mp，由主文件自己提供该张量。传了反而会因双份同名张量加载失败。
+if [[ $PLE != none ]]; then
+    [[ -f $PLE ]] || { echo "[ERROR] PLE sidecar 缺失: $PLE"; exit 1; }
+fi
 [[ -f $MMPROJ ]] || { echo "[WARN] mmproj 缺失: $MMPROJ（视觉不可用，文本不受影响）"; MMPROJ=""; }
 if port_busy; then
     echo "[ERROR] 端口 $PORT 已被占用"; ss -ltnp 2>/dev/null | grep ":$PORT " || true; exit 1
 fi
-echo "[OK] 自检通过：arch=qwen4exp，PLE sidecar 就绪，端口 $PORT 空闲，ICD=${VK_ICD_FILENAMES:-未设置}"
+echo "[OK] 自检通过：arch=qwen4exp，PLE=${PLE}，端口 $PORT 空闲，ICD=${VK_ICD_FILENAMES:-未设置}"
 [[ $MODE == check ]] && exit 0
 
 # ---- 参数档 ----
 # 上下文长度：模型原生 context_length = 1048576（GGUF 元数据实测），1M 不需 YaRN/RoPE 缩放。
-# KV 预算（q8_0，head_count_kv=2 × key/value_length=256 × 10 层 full attention）：
-#   = 10880 B/token → 262144 时 2.66 GiB；1048576 时 10.63 GiB；净增 7.97 GiB。
-# 显存合计（1M 档）：主干 24.07 GB + mmproj 0.86 + KV 11.41 + compute ≈0.6 ≈ 37 GB(GiB 口径 34.5)。
-# 实测 262K 时 VRAM 41.6 GB，1M 预计 50.2 GB，96 GiB carve-out 余量约 53 GB。
-# PLE 表 10.73 GiB 走磁盘，0 GiB 显存。
-# 回退到 262K：CTX_LEN=262144 环境变量即可，不改文件。
-CTX_LEN=${CTX_LEN:-1048576}
+# KV 预算：Qwen4EXP 是「双 KV」QSA 结构（llama-model.cpp needs_mem_idx）——
+#   indexer KV（K=V 各 5440 MiB @1M）+ attention KV（K 1360 + V 2720）+ MTP KV 2048。
+#   1M 总 KV ≈ 17 GiB；512K ≈ 8.5 GiB；262K ≈ 4.15 GiB。见 lessons L17。
+# ★★★ -c 是 KV 池「总量」，llama.cpp 按 -np 均分（src/llama-context.cpp:293
+#     `n_ctx_seq = n_ctx / n_seq_max`）。要 2 槽各 512K 必须 -c 1048576。
+# 默认档 512K（12-06 定）：decode 59.16 只比 262K 慢 1.1%、比 1M 快 3.8%，
+#   显存 46.7 GiB（49%）余量翻倍。需超长上下文时临时 `echo 1048576 > /tmp/q4-ctx` 切 1M。
+N_PARALLEL=${N_PARALLEL:-1}
+CTX_PER_SLOT=${CTX_PER_SLOT:-524288}
+CTX_LEN=${CTX_LEN:-$(( CTX_PER_SLOT * N_PARALLEL ))}
+# A/B 开关：/tmp/q4-ctx 写一个数字即覆盖「每槽」上下文（测 512K vs 1M 用）。
+# 与 /tmp/q4-mode 同一套约定，结论固化后必须删除。
+if [[ -f /tmp/q4-ctx ]]; then
+    _c=$(head -n1 /tmp/q4-ctx | tr -d '[:space:]')
+    if [[ -n $_c ]]; then
+        CTX_LEN=$(( _c * N_PARALLEL ))
+    fi
+fi
 case "$MODE" in
     multi) CTX_ARGS=(-c 65536 -np 2 -b 2048 -ub 1024) ;;
     # ub 1024 维持：2026-12-05 实测 ub2048 prefill 仅 +1.4% 却多占 4.8 GB，已否决。
-    *)     CTX_ARGS=(-c "$CTX_LEN" -np 1 -b 4096 -ub "${UB:-1024}") ;;
+    *)     CTX_ARGS=(-c "$CTX_LEN" -np "$N_PARALLEL" -b 4096 -ub "${UB:-1024}") ;;
 esac
 
 case "$MODE" in
@@ -168,7 +186,7 @@ esac
 # 2026-12-05 实测 on-disk 与「整表进显存」的 prefill 完全一致（832 vs 827 t/s @10.4K），
 # 说明磁盘随机读不是瓶颈，故保持 on-disk 省显存。PLE_ON_DISK=0 的对照档保留仅供复测。
 PLE_ARGS=()
-if [[ ${PLE_ON_DISK:-1} == 1 ]]; then
+if [[ ${PLE_ON_DISK:-1} == 1 && $PLE != none ]]; then
     PLE_ARGS=(-mp "$PLE" --ngram-cache "${NGRAM_CACHE_MB:-256}" --ngram-io-threads "${NGRAM_IO_THREADS:-64}")
 fi
 
@@ -206,21 +224,39 @@ if [[ -f /tmp/prompt_buf_off ]]; then
     export PROMPT_BUF_ON_GPU=0
 fi
 
-# prompt cache 与 checkpoint 在 1M 下必须缩容（2026-12-06 核算）：
-#   --cache-ram 16384 MiB 是 262K 时代设定（单条全量 KV 仅 2.66 GiB，可放 6 条）。
-#   1M 时单条全量 KV 已 10.63 GiB，host 侧 available 仅约 9 GiB → 保留 16 GiB 上限会挤爆
-#   GTT 池（全局 OOM 阈值 avail 494 MiB）。改 4096 MiB：长 prompt 直接跳过缓存，不 OOM。
-#   --ctx-checkpoints 同理：每个 checkpoint 存该 seq 到当前 pos 的完整 KV（PARTIAL_ONLY），
-#   1M 下最坏单个 10.6 GiB。16 个 → 必然爆。降为 4，MTP 回放只需最近 1–2 个。
-CTX_CACHE_RAM=${CTX_CACHE_RAM:-4096}
-CTX_CHECKPOINTS=${CTX_CHECKPOINTS:-4}
-TUNING=(
-    -ctk q8_0 -ctv q8_0
-    --context-shift
-    --cache-idle-slots -cms 8192
-    --cache-ram "$CTX_CACHE_RAM"
-    --ctx-checkpoints "$CTX_CHECKPOINTS"
-)
+# prompt cache 与 checkpoint（KV 尺寸已按 L17 纠正为 4080 B/token 主 attention +
+#   10880 的 indexer 是 QSA 索引不算 cache 复用口径）：
+#   512K 单槽全量 KV ≈ 8.5 GiB（含双 KV），host available 约 9 GiB。
+#   --cache-ram 8192：可缓存约 1 条全量，长 prompt 命中时不重复 prefill；
+#   超限则跳过缓存，不挤爆 GTT（全局 OOM 阈值 avail 494 MiB）。
+#   --ctx-checkpoints：checkpoint 用 ggml_prompt_bytes 走 Vulkan_HostDL，
+#   **物理落 carve-out，直接计入 VRAM**（server-context.cpp:1386 fork 私有改造）。
+#   单个 checkpoint 体积 ≈ tokens × 4080 B + 固定 SSM 126 MB（L17 纠正，旧 10880 已作废）。
+#   512K 满载 46.7 + 2.0 ≈ 48.7 GB，余量 47 GB，ckpt=1 安全。
+CTX_CACHE_RAM=${CTX_CACHE_RAM:-$(( N_PARALLEL > 1 ? 0 : 8192 ))}
+# ★★★ 2 槽以上必须同时关掉 cache-ram 与 ctx-checkpoints（2026-12-06 实测崩溃）
+#   两条路径都走 llama_context::state_seq_get_data → ggml_backend_tensor_get → ggml_abort：
+#     create_checkpoint (server-context.cpp:2386) 与 slot::prompt_save (:328, 由 :1695/:2473 触发)
+#   2 槽下这些 buffer 按单槽尺寸注册，拷贝越界直接 abort（进程整个退出，非单请求失败）。
+#   关闭后 MTP 仍正常（实测 draft_n=63 / accepted=56 / 62.37 t/s）。
+#   代价：失去跨任务 prompt cache 复用；同对话续轮不受影响（槽内 KV 仍保留）。
+CTX_CHECKPOINTS=${CTX_CHECKPOINTS:-$(( N_PARALLEL > 1 ? 0 : 1 ))}
+if (( N_PARALLEL > 1 )); then
+    TUNING=(
+        -ctk q8_0 -ctv q8_0
+        --context-shift
+        --cache-ram 0
+        --ctx-checkpoints 0
+    )
+else
+    TUNING=(
+        -ctk q8_0 -ctv q8_0
+        --context-shift
+        --cache-idle-slots -cms 8192
+        --cache-ram "$CTX_CACHE_RAM"
+        --ctx-checkpoints "$CTX_CHECKPOINTS"
+    )
+fi
 
 CMD=(
     "$BIN_DIR/llama-server"
@@ -232,7 +268,7 @@ CMD=(
 UI_PATH=${UI_PATH-/home/<user>/llama-ui-zh}
 [[ -n $UI_PATH && -d $UI_PATH ]] && CMD+=(--path "$UI_PATH")
 
-CMD+=( "${TUNING[@]}" "${REASONING[@]}" --metrics --host 0.0.0.0 --port "$PORT" )
+CMD+=( "${TUNING[@]}" "${REASONING[@]}" --fit off --metrics --host 0.0.0.0 --port "$PORT" )
 
 API_KEY_FILE=${API_KEY_FILE-/home/<user>/.llama-api-key}
 if [[ -f $API_KEY_FILE ]]; then

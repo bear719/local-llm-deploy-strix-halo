@@ -1,11 +1,15 @@
-# 本机大模型运行基线快照（起始 2026-11-06，持续更新至 2026-12-02）
+# 本机大模型运行基线快照（起始 2026-11-06，持续更新至 2026-12-07）
 
 来源：本机每日自动探测（无浏览器、全免登录 API 通道），起始 2026-11-06 05:00 (GMT+8)，随日报滚动修订。
 本篇只保留**对部署有复用价值**的部分：实测基线表、参数漂移项、上游动态、优化候选清单、风险项、测速纪律、离线排障。
 日报里的一次性条目（当日离线原因、逐条待办编号）已删；逐日明细见同目录 `2026-11-*-daily-report.md`。
 
 > 修订原则：**结论被实测推翻时就地改写作废**，不并列保留两种说法。
-> 已作废项：`--moe-cache-mib` 提速（见第五节）、「主 LLM 与渲染器无冲突」（见第八节）。
+> 已作废项：`--moe-cache-mib` 提速（见第五节）、「主 LLM 与渲染器无冲突」（见第八节）、Qwen3.6 期全部 decode / prefill 基线（2026-12-06 主力模型已换，见第十四节）。
+
+---
+
+> **★ 口径切换（2026-12-06）**：主力模型由 `Qwen3.6-35B-A3B-Q5_K_P` 换为 `Qwen4-35B-A3B-abliterated-P1Q5dense`。下文第二节表格为 **Qwen3.6 期历史基线**，不可与新模型数字直接比较；新基线见第十四节与 `models/qwen4-35b-a3b/`。
 
 ---
 
@@ -21,7 +25,7 @@
 
 ---
 
-## 二、当前运行方案实测基线
+## 二、Qwen3.6 期运行方案实测基线（历史，2026-11-06 ~ 12-05）
 
 | 项 | 值 | 来源 |
 |---|---|---|
@@ -257,6 +261,20 @@ cd $HOME/llama-qwen4exp-rocmfpx && git pull && cmake --build build-vk4 --target 
 4. **h3-ncnn-vulkan 是同 Vulkan、跨 GPU 的候选，不是本机结论**：README 一手 A/B（RX9060XT / RDNA4）为 1.64×（T2VA）/ 1.81×（FL2VA rough0）于 sd.cpp Vulkan；本机 gfx1151 APU 未安装、未实测，权重 128–206 GB，仅列 P1 A/B 候选，试跑须先暂停 llama 且 rough 3 不得用于成片。详见 `docs/2026-12-04-daily-report.md` 与 `models/minimax-h3/README.md` 的部署边界。
 
 **基线订正**：decode 区间补 75.83 / 88.40；接受率稳态区间不变（短窗值单列）；上游 b12904 → **b12969**、落后 ≈2080 → **≈2145** build；host 未收窄 53+ → **56+ 日**；prefill 基线仍为 pp4096 1463.91 ± 22.39 t/s，16K/32K 缺口未补。
+
+---
+
+## 十四、2026-12-05 ~ 12-07 增量结论（Qwen4 期）
+
+三条方法级判据 + 一次模型切换导致的基线重置：
+
+1. **环境变量必须以合入源码核验**：二手传播 `GGML_VK_FA_QTOK_FOLD=1` 为 #30190 开关 —— 证伪。合入提交 `2f94007cc` 中的真实变量名是 **`GGML_VK_FA_QTOK_FOLD_DISABLE`**（默认开启，变量存在即关闭），本机 fork 全树零命中。规则：环境变量 / 参数名进入启动命令前必须上游 + fork 双端 grep 符号名。
+2. **主力模型切换，旧基线全部作废**：Qwen3.6-35B-A3B-Q5_K_P → `Qwen4-35B-A3B-abliterated-P1Q5dense`（56.38B 参数 = 35B 主干 + ~20B PLE + ~2B MTP，33.14 GiB，1M 原生 ctx，来源 `[UNVERIFIED]`）。新基线：12-06 decode **62.35 t/s**（1M，MTP n=1）、12-07 **66.50 t/s**（512K，`--cache-ram 8192` / `--ctx-checkpoints 1` / `--fit off` 三项同时变更，**不 declare 提升**）；MTP 接受率 84.82% → 77.26%（不同窗口，不可连成趋势）。旧 4K prefill 1463.91 t/s 属 Qwen3.6，新模型 4096/16K/32K 全缺，**A2 仍为 P0**。上游 b12995 → b13023 → **b13034**，落后 ≈2210 build；host 未收窄 **59+ 日**。
+3. **★ 思考链关闭方式定案**：Qwen4 把正文写进 `reasoning_content`、`content` 为空。实测矩阵：单传 `{"reasoning_effort":"off"}` → **HTTP 500**（`Conflicting thinking settings: enable_thinking=true with reasoning_effort=off`）；`{"chat_template_kwargs":{"enable_thinking":false}}` → **200 且 `reasoning_content=None`**；两者都传 → 200。经 18090 的代理注入可兜底，直连 8080 必须显式注入。12-06 文档中的 `reasoning_effort=off` 直连命令**作废**。
+4. **显存反常增长须参数归因**：上下文 1M → 512K 而显存 41.73 → **48.89 GiB**；主要来自 `--cache-ram 4096 → 8192` 的预分配，不能按 KV 尺寸推算。四源交叉判据不变（`props.speculative.types` 恒不可信）。
+5. **运维补充**：8219 是 `flm serve hy-mt2-flash`，不是 llama-server；`/var/cache/apt/archives` 无 Mesa deb 备份，须 `apt-get download mesa-vulkan-drivers libgl1-mesa-dri libglx-mesa0 libegl-mesa0 mesa-libgallium libgbm1` 预置。上游 v1.1.x 有 `llama_batch_ext` 破坏性 API 变更且丢失私有 type 101 → **禁整包升级，只逐 PR cherry-pick**。
+
+详见 `docs/2026-12-05-daily-report.md` ~ `docs/2026-12-07-daily-report.md` 与 `models/qwen4-35b-a3b/`。
 
 ---
 

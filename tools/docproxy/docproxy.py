@@ -115,9 +115,13 @@ DUMP_PROMPT = os.environ.get("DUMP_PROMPT", "0").lower() not in ("0", "false", "
 DUMP_DIR = os.environ.get("DUMP_DIR", os.path.expanduser("~/.cache/docproxy_prompt_dump"))
 DUMP_MAX_BAGS = int(os.environ.get("DUMP_MAX_BAGS", "400"))
 
-# 上游单次请求总超时（秒）。2026-10-02 修复：原值 1800 太长，
-# 上游卡死时客户端要干等 30 分钟才报错，改为 600 尽快失败让客户端重试。
-UPSTREAM_TIMEOUT = int(os.environ.get("UPSTREAM_TIMEOUT", "600"))
+# 上游单次请求总超时（秒）。2026-10-02 曾从 1800 降到 600，理由是「上游卡死时
+# 客户端干等 30 分钟」。**2026-12-06 恢复 1800**：那个前提已不成立 ——
+#   84K prefill ≈ 150 s（旧口径），而 1M 上下文下实测 164K → 655 s、300K → 约 1000 s。
+#   600 s 会让所有 >140K 的请求必然 502（当天实测白等 7×600 s = 70 min）。
+# 配套：llama-server 已改 -np 2，客户端断开时即使有请求占住一个槽，另一槽仍可服务，
+#   不再出现「一个死请求堵死整机」的局面。
+UPSTREAM_TIMEOUT = int(os.environ.get("UPSTREAM_TIMEOUT", "1800"))
 # 流式转发时「单次 read 的 socket 超时」（秒）。必须 >> 最长 prefill 耗时：
 # 本机实测 84K tokens 冷启动 prefill ≈ 150s，更长上下文可达数百秒。
 # ⚠ 断不可直接套用下面的 HEARTBEAT_SEC！2026-10-03 事故根因：
@@ -127,7 +131,7 @@ UPSTREAM_TIMEOUT = int(os.environ.get("UPSTREAM_TIMEOUT", "600"))
 #   返回 502 → 客户端期待 SSE 却收到明文错误 → "aborted"。
 #   表现特征：耗时稳定卡在超时值、上游状态码=200、首字节=None、字节=0。
 # → 心跳改用 select 轮询实现（不置位 _timed_out）， socket 超时只作整体兜底。
-STREAM_READ_TIMEOUT = int(os.environ.get("STREAM_READ_TIMEOUT", "600"))
+STREAM_READ_TIMEOUT = int(os.environ.get("STREAM_READ_TIMEOUT", "1800"))
 # 流式转发时上游无数据的心跳间隔（秒）：定期发 SSE 注释，
 # 避免长 prefill 期间被客户端/中间层的 idle 超时判定为死连接。
 # 该值只用于 select 轮询间隔，严禁赋给 socket.settimeout（见上方说明）。
@@ -959,6 +963,13 @@ class Handler(BaseHTTPRequestHandler):
                 if "enable_thinking" not in ctk:
                     ctk["enable_thinking"] = False
                     body["chat_template_kwargs"] = ctk
+                    # qwen4exp 的 chat template 会校验这两者是否矛盾：
+                    #   enable_thinking=false 且 reasoning_effort 非 off → raise_exception
+                    #   "Conflicting thinking settings: enable_thinking=false with reasoning_effort=high"
+                    # WorkBuddy 在 supportsReasoning=true 时会自动带 reasoning_effort，
+                    # 与注入的 false 直接撞车（2026-12-06 实测 400）。既然本代理决定关思考，
+                    # 就把这个矛盾字段一并摘掉，否则下游模板无法渲染。
+                    body.pop("reasoning_effort", None)
                     raw = json.dumps(body).encode()
 
             # disclosure 模式 + 非流式 → 渐进式披露工具循环

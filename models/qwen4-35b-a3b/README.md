@@ -9,6 +9,7 @@
 | 文件 | 内容 |
 |---|---|
 | [`2026-12-05-p1q5dense-audit.md`](2026-12-05-p1q5dense-audit.md) | 审核报告：证据链、数值核对、两处旧结论作废、风险边界 |
+| [`2026-12-05-deployment-and-measurement.md`](2026-12-05-deployment-and-measurement.md) | 原始部署与实测记录：fork 五处适配、MTP/草稿量化调参、P1 自量化命令、质量探针 |
 | [`deployment.md`](deployment.md) | 部署与复现：fork 适配、量化命令、启动档位、面板重启坑、回滚 |
 | [`benchmarks.md`](benchmarks.md) | 基本测试结果：MTP 档位、草稿量化、P1 A/B、prefill、接受率、质量 |
 | [`start.sh`](start.sh) | 脱敏后的现役启动脚本（默认 1M 上下文、MTP n=1、PLE on-disk） |
@@ -24,8 +25,11 @@
 | decode（10 样本中位） | 57.61 → **64.58 t/s**（**+12.1%**；复测 64.12） |
 | prefill @10.4K | 832 → 824 t/s（−1.0%，噪声内） |
 | MTP | n=1 + 草稿 Q4_K_M；接受率 78.3%；n=2/3 更慢 |
-| 上下文 | 12-06 起脚本默认 **1048576**；P1 A/B 在 262144 下完成 |
-| 显存 | 262K 约 38.1 GB；当前 1M 实例实测 **49.90 GiB / 96 GiB** |
+| 上下文 | **12-06 晚起脚本默认 524288**（1M 原生可临时切）；P1 A/B 在 262144 下完成 |
+| 显存 | 262K 35.27 GiB｜512K **48.89 GiB**｜1M 差分 68.17 GiB / 早期实例 49.90 GiB（均 /96 GiB） |
+| decode（12-06/07 新档） | 62.35 t/s @1M → 66.50 t/s @512K；三项配置同时变更，**不 declare 提升** |
+| MTP 接受率 | 84.82%（1M 短窗）→ 77.26%（512K 重启后短窗），非同条件 |
+| 思考链 | 必须 `chat_template_kwargs.enable_thinking=false`；单传 `reasoning_effort=off` 实测 **500** |
 | 质量 | P1 A/B 3/3 正常；1M 档 07:12 探针 3/3 正常（`rep=1`） |
 
 ## 禁止事项

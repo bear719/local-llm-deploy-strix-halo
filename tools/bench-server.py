@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
+# 许可：CC0-1.0，公共领域贡献，无任何限制。
 """对运行中的 llama-server 做批量对话测速（OpenAI 兼容端点）。
 
 用法: python3 bench-server.py [次数] [端口]
 输出: 每次的 pp/tg 速率，以及中位数、draft 接受率增量
 """
 import json
+import os
 import statistics
 import sys
 import time
@@ -20,11 +22,26 @@ PROMPTS = [
 ]
 
 
+# 8080 自 2026-11-23 起要求鉴权（--api-key-file），bench 必须自带 Authorization，
+# 否则全部 401。密钥默认读 /home/<user>/.llama-api-key，可用 LLAMA_API_KEY_FILE 覆盖。
+def _load_key():
+    path = os.environ.get("LLAMA_API_KEY_FILE", "/home/<user>/.llama-api-key")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+API_KEY = _load_key()
+AUTH = {"Authorization": "Bearer " + API_KEY} if API_KEY else {}
+
+
 def post(path, payload):
     req = urllib.request.Request(
         URL + path,
         data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **AUTH},
     )
     with urllib.request.urlopen(req, timeout=300) as r:
         return json.loads(r.read())
@@ -33,7 +50,8 @@ def post(path, payload):
 def metrics_snapshot():
     """返回 (draft, accepted, steps)"""
     try:
-        txt = urllib.request.urlopen(URL + "/metrics", timeout=10).read().decode()
+        req = urllib.request.Request(URL + "/metrics", headers=AUTH)
+        txt = urllib.request.urlopen(req, timeout=10).read().decode()
     except Exception:
         return None
     out = {}
@@ -68,7 +86,8 @@ after = metrics_snapshot()
 print(f"--- {N} 次中位数 ---")
 print(f"  prefill: {statistics.median(pps):.2f} t/s   decode: {statistics.median(tgs):.2f} t/s")
 print(f"  decode 区间: {min(tgs):.2f} ~ {max(tgs):.2f} t/s")
-if before and after and all(before) and all(after):
+# 2026-12-05：去掉 all(before) 的短路条件（计数器从 0 起跑时会被判成"无数据"）
+if before and after:
     dd = after[0] - before[0]
     da = after[1] - before[1]
     ds = after[2] - before[2]

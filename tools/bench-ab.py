@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# 许可：CC0-1.0，公共领域贡献，无任何限制。
 """A/B 交错压测 llama-server 的 decode 速度。
 
 设计要点（遵循本机压测铁律）：
@@ -13,9 +14,23 @@
 """
 import argparse
 import json
+import os
 import statistics
 import urllib.request
 import uuid
+
+# 8080 自 2026-11-23 起要求鉴权（--api-key-file），不带 Authorization 会全部 401。
+def _load_key():
+    path = os.environ.get("LLAMA_API_KEY_FILE", "/home/<user>/.llama-api-key")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+API_KEY = _load_key()
+AUTH = {"Authorization": "Bearer " + API_KEY} if API_KEY else {}
 
 BODY = (
     "请从病理生理机制出发，系统阐述肝硬化门静脉高压的形成过程，"
@@ -25,10 +40,12 @@ BODY = (
 
 
 def post(port, payload, timeout=600):
+    hdr = {"Content-Type": "application/json"}
+    hdr.update(AUTH)
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/v1/chat/completions",
         data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
+        headers=hdr,
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
@@ -52,6 +69,8 @@ def one(port, n_predict):
         "pp": t.get("prompt_per_second"),
         "n_pred": t.get("predicted_n"),
         "n_prompt": t.get("prompt_n"),
+        "draft_n": t.get("draft_n", 0),
+        "draft_acc": t.get("draft_n_accepted", 0),
     }
 
 
@@ -69,19 +88,22 @@ def main():
         print(f"  预热 {i + 1}/{args.warmup}: {r['tg']:.1f} t/s (丢弃)")
 
     tg, pp = [], []
+    dn = da = 0
     for i in range(args.n):
         r = one(args.port, args.n_predict)
         tg.append(r["tg"])
         pp.append(r["pp"])
+        dn += r["draft_n"]
+        da += r["draft_acc"]
+        acc = (r["draft_acc"] / r["draft_n"] * 100) if r["draft_n"] else 0.0
         print(f"  [{args.tag}] #{i + 1}: decode {r['tg']:.2f} t/s | prefill {r['pp']:.1f} t/s "
-              f"| n_prompt={r['n_prompt']} n_pred={r['n_pred']}")
+              f"| draft {acc:.1f}% | n_prompt={r['n_prompt']} n_pred={r['n_pred']}")
 
+    acc_all = (da / dn * 100) if dn else 0.0
     print(f"RESULT {args.tag} decode_median={statistics.median(tg):.2f} "
           f"decode_min={min(tg):.2f} decode_max={max(tg):.2f} "
-          f"prefill_median={statistics.median(pp):.1f} n={args.n}")
+          f"prefill_median={statistics.median(pp):.1f} draft_acc={acc_all:.1f}% n={args.n}")
 
 
 if __name__ == "__main__":
     main()
-
-# 许可：CC0-1.0，公共领域贡献，无任何限制。
