@@ -1,4 +1,4 @@
-# 本机大模型运行基线快照（起始 2026-11-06，持续更新至 2026-12-07）
+# 本机大模型运行基线快照（起始 2026-11-06，持续更新至 2026-12-09）
 
 来源：本机每日自动探测（无浏览器、全免登录 API 通道），起始 2026-11-06 05:00 (GMT+8)，随日报滚动修订。
 本篇只保留**对部署有复用价值**的部分：实测基线表、参数漂移项、上游动态、优化候选清单、风险项、测速纪律、离线排障。
@@ -275,6 +275,24 @@ cd $HOME/llama-qwen4exp-rocmfpx && git pull && cmake --build build-vk4 --target 
 5. **运维补充**：8219 是 `flm serve hy-mt2-flash`，不是 llama-server；`/var/cache/apt/archives` 无 Mesa deb 备份，须 `apt-get download mesa-vulkan-drivers libgl1-mesa-dri libglx-mesa0 libegl-mesa0 mesa-libgallium libgbm1` 预置。上游 v1.1.x 有 `llama_batch_ext` 破坏性 API 变更且丢失私有 type 101 → **禁整包升级，只逐 PR cherry-pick**。
 
 详见 `docs/2026-12-05-daily-report.md` ~ `docs/2026-12-07-daily-report.md` 与 `models/qwen4-35b-a3b/`。
+
+---
+
+## 十五、2026-12-08 ~ 12-09 增量结论（Qwen4 期）
+
+**基线订正**：decode 区间补 12-08 **62.57** / 12-09 **69.32** t/s（均 n64、temp0、配置零变更，归 60–88 噪声带，不 declare 提升/回归）；MTP 接受率补 85.25% / 84.86%（启动累计，同口径窗口同步增长）；上游 b13034 → b13053 → **b13082**，落后 ≈2210 → **≈2258 build**；host 未收窄延续（12-07 记 59+ 日，按日递增）。新模型 4096/16K/32K prefill 基线仍缺，**A2 仍为 P0**。
+
+1. **★ DFlash2 投机候选（一手核验，未实测）**：lemonade #4293 同硬件 gfx1151 / ROCm b12817 实测，Qwen3.6-35B-A3B-UD-Q4_K_XL + 544 MB Q8_0 draft、`--spec-type draft-dflash --spec-draft-n-max 7` → B=1 decode **34.79 → 84.61–97.1 t/s**（3/3 编码/JSON/死锁测试通过）。本机 fork `--help` 确认支持 `draft-dflash` / `draft-dspark`，但模型目录 `*dflash*` / `*dspark*` **零命中**。两点未验证：draft 头为 Qwen3.6 训练、与 Qwen4 P1Q5dense 兼容性 `[UNVERIFIED]`；实测为 ROCm/HIP 路线，本机 Vulkan RADV 倍数不可外推。列 P1：下载到 `$HOME/models` → 离线 smoke test → A/B，**不进生产**。
+2. **★ 上游 RDNA3 RADV prefill 回退：#32528 必须成对 #33651**：#32528（12-01 merged）对所有 `AMD_RDNA3` 开 `cm1 MMQ magic bias`；#33651（open）主张仅在 `eAmdProprietary` 保留，实测 890M pp4096 **526→567（+7.8%）**、780M +3.5~3.7%。本机 fork b10824 早于两者 → **当前不受影响**。规则：**禁止单独 cherry-pick #32528**；未来升级须两者成对带入，升级前后各跑 `llama-bench -p4096 -r3` 对比。
+3. **1M ctx + MTP 硬约束**（二手聚合，待本机验证）：1M 下开 MTP 触发 `failed to allocate compute buffers`，须 q4_0 KV 且关 MTP；本机 512K + q8_0 + MTP n-max1 为安全档，**禁止直接把 `-c` 拉 1M 并保持 MTP**。
+4. **外部 draft 与内置 MTP 双加载（PR #34129，open）**：加载外部 MTP drafter 时若模型自带 MTP，两者都会加载。当前走内置 `draft-mtp` 不命中；若上 DFlash2 外部 draft 须关注重复加载（本机 fork 无此 PR）。另 PR #34141（Vulkan cm2 尾部整块加载，RTX 5090 pp512 +1.5~15.2%）为 NVIDIA 编译器平台数据，gfx1151 RADV 无数据，P2 观察禁外推。
+5. **MTP n-max 1 边界再获佐证**：CyberQ（12-04，二手聚合）16 GB 卡 / 26 层落 CPU，草稿 3 接受率约 37%、长文反慢，草稿 1 接受率 76–82%、temp0 +26%；本机 n-max1 / 84.86% 与上沿一致 → **维持 n-max1，A4「改 2」仍需面板 A/B**，倍数不可跨卡外推。
+6. **同硬件路线判断**：llamaperf（12-02，一手）Strix Halo 128GB 实测 Vulkan decode 21.7 vs ROCm 16.9、prefill@32K 308 vs 211 → **佐证保留 Vulkan RADV 栈**；Loom 0.2.0 + dspark 63.2 t/s 为独立引擎，不可与本机 llama.cpp 直接比较。AkitaOnRails（12-04）Qwen4 ROCm UD-IQ4_NL + MTP n2 decode 44.9→65.2 t/s（MTP +40.5%）、32K prefill 974 t/s，与本机 62.57/69.32 量级接近但量化/后端均不同，不作同条件比较。
+7. **fork 开关一手核验**：`llama-server --help` 实测存在 `-lm/--load-mode`、`-lzm/--lazy-mode`、`--ngram-on-disk`、`-mp/--model-ple`、`--moe-cache-mib`、`draft-dflash/draft-dspark`，当前均未启用；只用 `--ngram-cache 256` + `--ngram-io-threads 64`。`--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU` 将 20B PLE 留内存/SSD 列 P2 评估，须先确认 P1Q5dense Engram 布局。
+8. **上游批次甄别**：b13053 核心 `#33267`（Vulkan FA split_k / MLA，本机 GQA 收益未知、未落地）；b13082 五个 release 核心全为 Metal/CUDA（`#33999 / #34025 / #33682 / #33990`）+ 平台无关 `#33709`。本机 Vulkan APU 对本批改动无直接收益，继续只逐 PR cherry-pick。
+9. 出片侧 h3 配置零漂移（B2/B4/B7/B8/B12 延续），Mesa deb 备份仍缺失、h3-ncnn-vulkan 仍为 P1 未实测候选。
+
+详见 `docs/2026-12-08-daily-report.md`、`docs/2026-12-09-daily-report.md` 与 `models/qwen4-35b-a3b/`。
 
 ---
 

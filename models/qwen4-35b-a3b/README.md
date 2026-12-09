@@ -32,6 +32,16 @@
 | 思考链 | 必须 `chat_template_kwargs.enable_thinking=false`；单传 `reasoning_effort=off` 实测 **500** |
 | 质量 | P1 A/B 3/3 正常；1M 档 07:12 探针 3/3 正常（`rep=1`） |
 
+## 近期专题（2026-12-08 ~ 12-09）
+
+- **投机后端候选：DFlash2**（`docs/2026-12-08-daily-report.md`）：lemonade #4293 一手实测（同硬件 gfx1151 / ROCm b12817，Qwen3.6-35B-A3B-UD-Q4_K_XL + 544 MB Q8_0 draft，`--spec-type draft-dflash --spec-draft-n-max 7`）decode **34.79 → 84.61–97.1 t/s**。本机 fork `--help` 确认支持 `draft-dflash` / `draft-dspark`，但 draft 权重零命中；draft 头为 Qwen3.6 训练、与 P1Q5dense 兼容性 `[UNVERIFIED]`，ROCm 倍数不可外推到本机 Vulkan。列 P1：下载到 `$HOME/models` → 离线 smoke test → A/B，不进生产。
+- **★ 上游 RDNA3 RADV prefill 回退**（`docs/2026-12-09-daily-report.md`）：#32528（merged）对所有 `AMD_RDNA3` 开 `cm1 MMQ magic bias`，890M pp4096 回退最高 9%；修复 #33651 仍 open。本机 fork b10824 早于两者、当前不受影响；未来升级 **禁止单独 cherry-pick #32528**，必须 #32528 + #33651 成对，升级前后各跑 `llama-bench -p4096 -r3` 对比。
+- **外部 draft 双加载**（PR #34129，open）：加载外部 MTP drafter 时若模型自带 MTP，两者都会加载。当前内置 `draft-mtp` 不命中；若上 DFlash2 须关注重复加载。
+- **1M + MTP 硬约束**（二手聚合，待本机验证）：1M 下开 MTP 触发 `failed to allocate compute buffers`，须 q4_0 KV 且关 MTP；当前 512K + q8_0 + MTP 安全档不变。
+- **MTP n-max1 边界**：CyberQ（12-04）16GB 卡 n=3 接受率约 37%、长文反慢，n=1 为 76–82%；本机 n-max1 / 84.86% 处上沿，维持不变，A4「改 2」仍需面板 A/B。llamaperf 同硬件实测 Vulkan decode 21.7 > ROCm 16.9，佐证保留 Vulkan RADV 栈。
+- **本机 fork 开关核验**：`--help` 实测 `-lm` / `-lzm` / `--ngram-on-disk` / `-mp` / `--moe-cache-mib` / `draft-dflash/draft-dspark` 均存在但未启用；PLE 卸载 (`-ot per_layer_token_embd=CPU`) 列 P2 评估，须先确认 Engram 布局。
+- **新档性能**：12-08 decode 62.57 / MTP 85.25%；12-09 decode 69.32 / MTP 84.86%；VRAM 44%，进程 12-06 起未重启；均落噪声带，不 declare 提升/回归。上游 b13053 → b13082，落后约 2258 build。
+
 ## 禁止事项
 
 - 不得启用 `GGML_VK_DENSE_WAVE32`：本 fork 缺 coopmat tile 同步修正，`=1`/`=2` 均产生数值错误与虚高速度；此前「+13.5%」结论已作废。

@@ -525,6 +525,19 @@ Strix Halo Vulkan pp 修复后 vs ROCm（kblip，他人实测）：16k 633/346�
 
 本轮重建 `model/qwen4-35b-a3b` 与 `model/minimax-h3` 两条分支；`drama/*` 无源变更，未动。
 
+## 近期同步（2026-12-08 ~ 12-09）：DFlash2 候选、RDNA3 回退成对约束
+
+本批命中 2 篇源日报，落在 `docs/`（2 篇提炼重写日报 + `docs/10` 基线第十五节）与 `models/qwen4-35b-a3b/`（README 新增专题 → 触发该分支重建）。`drama/*` 与 `director-console/` 无源变更，未动。
+
+1. **DFlash2 投机进入候选池**：lemonade #4293 一手实测（同硬件 gfx1151 / ROCm）显示 draft-dflash n-max7 把 decode 从 34.79 提到 84.61–97.1 t/s。本机 fork 支持该开关但 draft 权重零命中，且与 Qwen4 P1Q5dense 的兼容性未经本机验证 → 只列 P1（下载 + 离线 smoke test + A/B），**不进生产**，ROCm 倍数不外推。
+2. **★ 上游 RDNA3 RADV prefill 回退：#32528 与 #33651 必须成对**：#32528（已 merged）对 RDNA3 开 cm1 MMQ magic bias，实测 pp 最高回退 9%；修复 #33651 仍 open。本机 fork 两者皆无 → 当前不受影响；未来升级禁止单独 cherry-pick #32528，升级前后各跑 `llama-bench -p4096 -r3` 对比。
+3. **1M + MTP 硬约束**（二手聚合，待本机验证）：1M 下开 MTP 触发 `failed to allocate compute buffers`；本机 512K + q8_0 + MTP n-max1 安全档不变，禁止直接拉 1M。
+4. **MTP n-max1 再获边界佐证**：CyberQ 16GB 卡实测 n=3 接受率约 37%、长文反慢，n=1 为 76–82%；本机 84.86% 处上沿，维持 n-max1。llamaperf 同硬件实测 Vulkan > ROCm，佐证保留 Vulkan RADV 栈。
+5. **fork 开关一手核验**：`--help` 实测 `-lm` / `-lzm` / `--ngram-on-disk` / `-mp` / `--moe-cache-mib` / `draft-dflash/draft-dspark` 均存在但未启用；环境变量与参数名进入启动命令前必须双端 grep 符号名（延续纪律）。
+6. **上游批次甄别**：b13053（#33267 Vulkan FA split_k/MLA）与 b13082（全 Metal/CUDA + 平台无关 #33709），本机 Vulkan APU 无直接收益，落后约 2258 build，只逐 PR cherry-pick。
+
+上游 decode 62.57 / 69.32 t/s 与 MTP 85.25% / 84.86% 均落噪声带，不 declare 提升/回归。
+
 ## 通用前置（必读）
 
 - `VK_ICD_FILENAMES` 必须指向真实存在的 ICD 文件，否则 Vulkan 枚举不到设备 → 静默退化 CPU 推理（速度掉 2 倍+ 且不报错）。
