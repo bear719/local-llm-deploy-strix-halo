@@ -1,4 +1,4 @@
-# 本机大模型运行基线快照（起始 2026-11-06，持续更新至 2026-12-09）
+# 本机大模型运行基线快照（起始 2026-11-06，持续更新至 2026-12-11）
 
 来源：本机每日自动探测（无浏览器、全免登录 API 通道），起始 2026-11-06 05:00 (GMT+8)，随日报滚动修订。
 本篇只保留**对部署有复用价值**的部分：实测基线表、参数漂移项、上游动态、优化候选清单、风险项、测速纪律、离线排障。
@@ -293,6 +293,22 @@ cd $HOME/llama-qwen4exp-rocmfpx && git pull && cmake --build build-vk4 --target 
 9. 出片侧 h3 配置零漂移（B2/B4/B7/B8/B12 延续），Mesa deb 备份仍缺失、h3-ncnn-vulkan 仍为 P1 未实测候选。
 
 详见 `docs/2026-12-08-daily-report.md`、`docs/2026-12-09-daily-report.md` 与 `models/qwen4-35b-a3b/`。
+
+---
+
+## 十六、2026-12-10 ~ 12-11 增量结论（Qwen4 期）
+
+**基线订正**：decode 补 12-10 短 n64 **61.05** / 长 n128 **64.72**、12-11 短 n64 **66.79** t/s（均 temp0、配置零变更、进程 PID 641187 未重启，归 60–88 噪声带，不 declare 提升/回归）；MTP 接受率补 84.71% / 84.70%（启动累计，同口径窗口同步增长）；上游 b13082 → b13120 → **b13146**，落后 ≈2258 → **≈2290 build**；host 未收窄延续递增（12-07 记 59+ 日）。新模型 4096/16K/32K prefill 基线仍缺，**A2 仍为 P0**。VRAM 约 44.5 GiB / 96（46%）。
+
+1. **★ #33170 是第一条直接命中本机 Vulkan + MoE 路径的上游修复（P1 backport）**：b13120 的 `topk_moe` 专家选择改用编译期界，`probs[]` 留寄存器避免 spill、非法项预置 `-INFINITY`。作者微基准 Radeon iGPU 160/288/384 experts −19.1%/−11.9%/−13.6%。本机 `git log --all --grep='33170\|-INFINITY'` 零命中、fork HEAD `75147a27e` 未含；本机同为 Vulkan + A3B MoE。禁整包升级，**在独立 worktree cherry-pick 1352b6e5 → 重建 → 同 prompt A/B → `test-backend-ops test -o TOPK_MOE -b Vulkan0`**，微基准倍数不外推 gfx1151。
+2. **★ PR #34330 XDNA2 NPU 后端：硬件具备、后端缺失（P1 观察）**：`/dev/accel/accel0` 存在、`amdxdna` 已加载且被引用、8219 flm 在用；但 PR open、`GGML_XDNA=OFF` 默认、仅覆盖 bfp16/Q6_K/Q8_0 与 MoE，本机 Q4_K-Medium + Vulkan 当前不可套。待合并且出现 Q4_K/Vulkan 混合证据再评估，禁改启动参数。
+3. **PR #34174 `LLAMA_KV_MMAP_DIR`（open）**：q8_0 KV 下 10.9 KB/token 的 QSA K/V 移 host，约 5× ctx/GB VRAM。本机 512K + q8_0 在 96 GiB 池内无压力，当前无收益；未来 1M 设备内存不足时优于「q4_0 KV + 关 MTP」。禁提前改配置。
+4. **「先验必须按实际采样档重测」方法（gufo 一手）**：gufo 12-09 提交以默认采样重标定 DFlash2 先验，Qwen4 C1 +7.9%、Flash-Next +1.7~1.8%、greedy 不变，「采样温度减半」被否决（−4.0%）。gufo 为独立 ROCm 引擎、数字不外推，但该方法适用于本机 DFlash2 候选（draft 权重仍零命中）。
+5. **MTP n1 与 `-ub 1024` 再获佐证（他人实测）**：16GB 卡扫描 n24 接受率 0.954/70.8 t/s、`moe-cache-mib 2000` 反慢、`-ub 512→1024` prefill +44%；8GB 卡 MTP 外挂 4090 2.9× vs 5060 1.27× → **显存带宽决定 MTP 收益上限**，与本机接受率高但 decode 受带宽限制一致。维持 n-max1、`-ub 1024`，不动 `moe-cache-mib`。
+6. **二手 Vulkan 开关须核对适用平台**：b13121 的 128×128 matmul tile 仅 RADV/Vega20（GCN）实测，本机 RDNA3.5（gfx1151）不命中；延续「环境变量/参数名进入启动命令前必须上游 + fork 双端 grep 符号名」纪律。
+7. **出片侧 h3 配置零漂移**（B2/B4/B7/B8/B12 延续），Mesa deb 备份仍缺失、h3-ncnn-vulkan 仍 P1 未实测。
+
+详见 `docs/2026-12-10-daily-report.md`、`docs/2026-12-11-daily-report.md` 与 `models/qwen4-35b-a3b/`。
 
 ---
 

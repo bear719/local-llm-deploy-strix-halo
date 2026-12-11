@@ -71,6 +71,8 @@
 │   ├── 2026-12-05-daily-report.md       # QTOK_FOLD 伪开关证伪、MTP 四源交叉、渲染串行
 │   ├── 2026-12-06-daily-report.md       # 主力换 Qwen4 P1Q5dense、1M 原生、--help 一手核验
 │   ├── 2026-12-07-daily-report.md       # 512K 定策、思考链字段实测矩阵、显存反常增长
+│   ├── 2026-12-10-daily-report.md       # #33170 Vulkan MoE 优化命中、#34174 KV mmap、DFlash2 先验重标定
+│   ├── 2026-12-11-daily-report.md       # XDNA2 NPU 后端 + 本机硬件核查、b13146、MTP n1 佐证
 │   └── 2026-11-*.md                     # 每日增量专题与运行快照，见「近期同步」
 ├── models/
 │   ├── qwen3.6-35b-a3b-moe/             # start.sh + benchmarks + legacy-params
@@ -107,6 +109,9 @@
 │   ├── gguf-bpw.py                      # GGUF 每 token 必读字节静态解剖
 │   ├── intel-longctx.py  intel-probe.py # 长上下文智力与速度 / 医学陷阱题验证
 │   ├── q4-restart.py  rename-instance.py  mcsm-api-update-instance.py # 面板托管运维三件套
+│   ├── q4-stop-only.py                  # 面板「只停不启」实例（为引擎实测腾 carve-out 显存，等退净）
+│   ├── hf-parallel-download.py          # HF GGUF 分片多线程断点续传下载 + 合并（HTTP Range）
+│   ├── bench-magnitude.py  bench-q6-decode.py # Magnitude Q6 档 decode 测速（预热丢弃 / ≥10 样本中位）
 │   ├── bench-ledger.py                  # ★ A/B 六属性 + 指纹保鲜台账（指纹变则旧结论 STALE）
 │   ├── test-npu.py  test-sampling.py    # NPU 与采样验证
 │   ├── analyze_prompt_dump.py           # 请求快照分析：稳定公共前缀 token 数与预加载判定
@@ -537,6 +542,18 @@ Strix Halo Vulkan pp 修复后 vs ROCm（kblip，他人实测）：16k 633/346�
 6. **上游批次甄别**：b13053（#33267 Vulkan FA split_k/MLA）与 b13082（全 Metal/CUDA + 平台无关 #33709），本机 Vulkan APU 无直接收益，落后约 2258 build，只逐 PR cherry-pick。
 
 上游 decode 62.57 / 69.32 t/s 与 MTP 85.25% / 84.86% 均落噪声带，不 declare 提升/回归。
+
+## 近期同步（2026-12-10 ~ 12-11）：本机路径命中上游、NPU 后端就绪信号
+
+本批 4 个源文件来自 `tools/`（12-11 新增），2 篇源日报落在 `docs/`（提炼重写），另更新 `docs/10` 第十六节与 `models/qwen4-35b-a3b/README.md`。`drama/*` 与 `director-console/` 无源变更，未动。
+
+1. **★ #33170 是第一条直接命中本机 Vulkan + MoE 路径的上游修复**：b13120 的 `topk_moe` 专家选择改用编译期界、寄存器驻留，Radeon iGPU 160 experts 微基准 −19.1%。本机 fork HEAD `75147a27e` 未含，列 P1 backport（独立 worktree cherry-pick → 重建 → 同 prompt A/B → `test-backend-ops`），禁整包升级、倍数不外推 gfx1151。
+2. **★ PR #34330 XDNA2 NPU 后端：本机硬件 + 驱动已就位**：`/dev/accel/accel0` 存在、`amdxdna` 加载且被引用、8219 flm 在用；但 PR open、`GGML_XDNA=OFF` 默认、无 Q4_K/Vulkan 覆盖证据 → P1 观察，当前禁改参数。这是首个「本机具备前提、主线正在实现」的 NPU 加速方向。
+3. **PR #34174 `LLAMA_KV_MMAP_DIR`**（open）：QSA K/V 移 host mmap，约 5× ctx/GB VRAM；本机 512K + q8_0 在 96 GiB 池内无压力，当前无收益，未来 1M 备选，禁提前改配置。
+4. **「先验按采样档重测」方法**（gufo 一手）：DFlash2 按默认采样重标定 Qwen4 +7.9%、「采样温度减半」被否决（−4.0%）；gufo 为 ROCm 独立引擎不外推，方法适用于本机 DFlash2 候选（权重仍零命中）。
+5. **MTP n1 / `-ub 1024` 再获佐证**（他人实测）：16GB 卡 n24 接受率 0.954、`moe-cache-mib 2000` 反慢、`-ub 512→1024` prefill +44%；8GB 卡 MTP 外挂 4090 2.9× vs 5060 1.27× → 显存带宽决定 MTP 收益上限。维持现档不动。
+6. **新增工具**：`tools/q4-stop-only.py`（面板只停不启、等进程退净，为引擎实测腾显存）、`tools/hf-parallel-download.py`（GGUF 分片多线程断点续传）、`tools/bench-magnitude.py` + `bench-q6-decode.py`（Magnitude Q6 档 decode 测速，预热丢弃 + ≥10 样本中位）。
+7. 上游 b13082 → b13120 → b13146（落后约 2290 build）；decode 61.05 / 64.72 / 66.79 t/s 与 MTP 84.71% / 84.70% 均落噪声带，不 declare 提升/回归；h3 配置零漂移。
 
 ## 通用前置（必读）
 

@@ -32,7 +32,7 @@
 | 思考链 | 必须 `chat_template_kwargs.enable_thinking=false`；单传 `reasoning_effort=off` 实测 **500** |
 | 质量 | P1 A/B 3/3 正常；1M 档 07:12 探针 3/3 正常（`rep=1`） |
 
-## 近期专题（2026-12-08 ~ 12-09）
+## 近期专题（2026-12-08 ~ 12-11）
 
 - **投机后端候选：DFlash2**（`docs/2026-12-08-daily-report.md`）：lemonade #4293 一手实测（同硬件 gfx1151 / ROCm b12817，Qwen3.6-35B-A3B-UD-Q4_K_XL + 544 MB Q8_0 draft，`--spec-type draft-dflash --spec-draft-n-max 7`）decode **34.79 → 84.61–97.1 t/s**。本机 fork `--help` 确认支持 `draft-dflash` / `draft-dspark`，但 draft 权重零命中；draft 头为 Qwen3.6 训练、与 P1Q5dense 兼容性 `[UNVERIFIED]`，ROCm 倍数不可外推到本机 Vulkan。列 P1：下载到 `$HOME/models` → 离线 smoke test → A/B，不进生产。
 - **★ 上游 RDNA3 RADV prefill 回退**（`docs/2026-12-09-daily-report.md`）：#32528（merged）对所有 `AMD_RDNA3` 开 `cm1 MMQ magic bias`，890M pp4096 回退最高 9%；修复 #33651 仍 open。本机 fork b10824 早于两者、当前不受影响；未来升级 **禁止单独 cherry-pick #32528**，必须 #32528 + #33651 成对，升级前后各跑 `llama-bench -p4096 -r3` 对比。
@@ -41,6 +41,14 @@
 - **MTP n-max1 边界**：CyberQ（12-04）16GB 卡 n=3 接受率约 37%、长文反慢，n=1 为 76–82%；本机 n-max1 / 84.86% 处上沿，维持不变，A4「改 2」仍需面板 A/B。llamaperf 同硬件实测 Vulkan decode 21.7 > ROCm 16.9，佐证保留 Vulkan RADV 栈。
 - **本机 fork 开关核验**：`--help` 实测 `-lm` / `-lzm` / `--ngram-on-disk` / `-mp` / `--moe-cache-mib` / `draft-dflash/draft-dspark` 均存在但未启用；PLE 卸载 (`-ot per_layer_token_embd=CPU`) 列 P2 评估，须先确认 Engram 布局。
 - **新档性能**：12-08 decode 62.57 / MTP 85.25%；12-09 decode 69.32 / MTP 84.86%；VRAM 44%，进程 12-06 起未重启；均落噪声带，不 declare 提升/回归。上游 b13053 → b13082，落后约 2258 build。
+
+### 2026-12-10 ~ 12-11 新增
+
+- **★ #33170 首个直接命中本机路径的上游修复（P1 backport）**：b13120（12-09 merged）的 `topk_moe` 专家选择改用编译期界，`probs[]`/`selection_probs[]` 留寄存器避免 spill、非法项预置 `-INFINITY`。作者微基准 Radeon iGPU 160/288/384 experts 耗时 −19.1%/−11.9%/−13.6%（`test-backend-ops`，负值为提速）。本机 `git log --all --grep='33170\|-INFINITY'` 零命中、fork HEAD `75147a27e` 未含；本机正是 Vulkan + A3B MoE。执行路径：独立 worktree cherry-pick `1352b6e5` → `cmake --build build-moe` → 同 prompt A/B → `test-backend-ops test -o TOPK_MOE -b Vulkan0`；**微基准倍数不外推 gfx1151，未 A/B 通过不得切生产二进制，禁整包升级**。上游 b13120 → b13146，落后约 2290 build。
+- **PR #34174（open）`LLAMA_KV_MMAP_DIR`**：q8_0 KV 下 10.9 KB/token 的 QSA K/V 移 host mmap，约 5× ctx/GB VRAM。本机 512K + q8_0 在 96 GiB 池内无压力，当前无收益；未来 1M 设备内存不足时优于「q4_0 KV + 关 MTP」，禁提前改配置。
+- **★ PR #34330 XDNA2 NPU 后端（open，P1 观察）**：本机 `/dev/accel/accel0` 存在、`amdxdna` 已加载且被 `amd_pmf`/`gpu_sched` 引用、8219 flm 在用 → 硬件 + 驱动已就绪；但 PR 默认 `GGML_XDNA=OFF`、仅覆盖 bfp16/Q6_K/Q8_0 与 MoE，本机 Q4_K-Medium + Vulkan 当前不可套。待合并且出现 Q4_K/Vulkan 混合证据再评估，禁改启动参数。
+- **DFlash2 先验按采样档重标定（gufo 一手，方法可借鉴）**：gufo 12-09 以默认采样重测，Qwen4 C1 +7.9%、greedy 不变，「采样温度减半」被否决（−4.0%）。gufo 为 ROCm 独立引擎、数字不外推，但「先验必须按实际采样档重测」适用于本机未来 DFlash2 上机评估（draft 权重仍零命中）。
+- **新档性能**：12-10 decode 61.05（短 n64）/ 64.72（长 n128）、MTP 84.71%；12-11 decode 66.79（短 n64）、MTP 84.70%；VRAM 约 44.5 GiB / 96，进程 PID 641187 自 12-06 起未重启；均落 60–88 噪声带，**不 declare 提升/回归**。prefill 4096 基线仍缺，A2 为 P0。
 
 ## 禁止事项
 
