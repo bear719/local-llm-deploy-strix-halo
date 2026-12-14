@@ -73,6 +73,9 @@
 │   ├── 2026-12-07-daily-report.md       # 512K 定策、思考链字段实测矩阵、显存反常增长
 │   ├── 2026-12-10-daily-report.md       # #33170 Vulkan MoE 优化命中、#34174 KV mmap、DFlash2 先验重标定
 │   ├── 2026-12-11-daily-report.md       # XDNA2 NPU 后端 + 本机硬件核查、b13146、MTP n1 佐证
+│   ├── 2026-12-12-daily-report.md       # 长上下文 decode 崩塌实测、#33937、b13171
+│   ├── 2026-12-13-daily-report.md       # draft 头换 b 变体、崩塌未复现、MTP 头量化佐证
+│   ├── 2026-12-14-daily-report.md       # #34491 输出 KLD 4×、#27950 作废、backend_sampling 验证
 │   └── 2026-11-*.md                     # 每日增量专题与运行快照，见「近期同步」
 ├── models/
 │   ├── qwen3.6-35b-a3b-moe/             # start.sh + benchmarks + legacy-params
@@ -112,6 +115,16 @@
 │   ├── q4-stop-only.py                  # 面板「只停不启」实例（为引擎实测腾 carve-out 显存，等退净）
 │   ├── hf-parallel-download.py          # HF GGUF 分片多线程断点续传下载 + 合并（HTTP Range）
 │   ├── bench-magnitude.py  bench-q6-decode.py # Magnitude Q6 档 decode 测速（预热丢弃 / ≥10 样本中位）
+│   ├── gguf-meta.py  gguf-tensors.py     # GGUF 元数据 / 张量形状与字节静态解剖
+│   ├── gguf-merge-mtp.py  gguf-strip-mtp.py # GGUF 合并 / 剥离 MTP 草稿头
+│   ├── probe-fields.py                  # GGUF 字段探针 ProbeFields 快速核验
+│   ├── probe-mtp-trigger.py  probe-mtp-series.py # MTP 触发条件 / 连续请求启用曲线探针
+│   ├── exp-mtp-depth.py  exp-hybrid-restore.py  bench-cold-mtp.py # MTP 有效深度 / 混合恢复 / 冷请求 A/B
+│   ├── gen-imatrix-corpus.py  gen-quant-rules.py # imatrix 校准语料生成 / 量化规则生成
+│   ├── quality-mag.py  quality-deep.py  # Magnitude 输出质量抽检 / 量化档深度质量对照
+│   ├── bench-mag-generic.py  bench-llama-same.py  bench-decode.py # 任意模型 / 同 prompt 对照 / decode 测速
+│   ├── cleanup-20261212.py  cleanup-20261212-r2.py # 白名单式实验产物清理（libc unlink 绕过 safe-delete）
+│   ├── merge-parts.py  dl-q6-abl.sh     # GGUF 分片合并 / Q6 权重分段下载
 │   ├── bench-ledger.py                  # ★ A/B 六属性 + 指纹保鲜台账（指纹变则旧结论 STALE）
 │   ├── test-npu.py  test-sampling.py    # NPU 与采样验证
 │   ├── analyze_prompt_dump.py           # 请求快照分析：稳定公共前缀 token 数与预加载判定
@@ -554,6 +567,18 @@ Strix Halo Vulkan pp 修复后 vs ROCm（kblip，他人实测）：16k 633/346�
 5. **MTP n1 / `-ub 1024` 再获佐证**（他人实测）：16GB 卡 n24 接受率 0.954、`moe-cache-mib 2000` 反慢、`-ub 512→1024` prefill +44%；8GB 卡 MTP 外挂 4090 2.9× vs 5060 1.27× → 显存带宽决定 MTP 收益上限。维持现档不动。
 6. **新增工具**：`tools/q4-stop-only.py`（面板只停不启、等进程退净，为引擎实测腾显存）、`tools/hf-parallel-download.py`（GGUF 分片多线程断点续传）、`tools/bench-magnitude.py` + `bench-q6-decode.py`（Magnitude Q6 档 decode 测速，预热丢弃 + ≥10 样本中位）。
 7. 上游 b13082 → b13120 → b13146（落后约 2290 build）；decode 61.05 / 64.72 / 66.79 t/s 与 MTP 84.71% / 84.70% 均落噪声带，不 declare 提升/回归；h3 配置零漂移。
+
+## 近期同步（2026-12-12 ~ 12-14）：长上下文崩塌未复现、MTP 质量风险升级、draft 头量化 A/B
+
+本批 21 个源文件：`tools/` 20 个（12-12 新增脚本）+ 根目录 `start-qwen4-35b-a3b.sh`（覆盖 `models/qwen4-35b-a3b/start.sh`）；3 篇源日报落 `docs/`（提炼重写）。另更新 `docs/10` 第十七节与 `models/qwen4-35b-a3b/README.md`；`drama/*` 与 `director-console/` 无源变更，未动。
+
+1. **★ 长上下文 decode 崩塌：实测确凿但未复现（P0 受控复现）**：12-12 短 prompt 40–67 t/s、14,223 prompt → **2.90 t/s**（降 95%）；12-13 同法 4,314/9,004 token → 67/63 t/s 未复现。换头+重启+prompt 分布三变量同变，上游 #33937（QSA indexer 无 fp16 落 CPU）提供候选机制但本机 gfx1151 有 fp16、fork 缺修复。**禁改生产、禁对外发布结论**，须独立只读 llama-bench 分级复现。
+2. **★ issue #34491：同硬件同模型族输出 KLD 4×（MTP 质量核对升级 P0）**：395/gfx1151 上 Qwen4-35B CPU vs Vulkan KLD 0.0325 vs Qwen3.6 的 0.0080；CPU vs CPU 双构建 0.0316 → 疑 MoE router top-k 边界敏感（他人推测）。症状句中混入 CJK/西里尔/杜撰词；本机同款硬件 + MTP n1 必须人工核对。**旧引用 #27950 经 API 核实 Not Found、无法溯源，作废**。
+3. **★ backend_sampling 开关验证闭环：P1 → 已验证无效**：本机该字段为请求期可变（`server-schema.cpp:187`），无需重启；6 场景交替 A/B 仅 +0.3~0.8%（噪声带内）、seed42 输出逐字一致。他人 +18% 来自 CPU MoE 卸载场景，本机 `-ngl 999` 全驻留不可复现。保持默认 false。
+4. **draft 头量化 A/B 方向**：llamaperf 一手「MTP 头 BF16→Q8_0 是最大增益，3 tokens 反降」；本机 12-13 起默认 `mtp-b-em-iq4nl-outq4k`（IQ4_NL experts + Q4_K out，1140 MB），c/d/e 三候选未 bench `[UNVERIFIED]`，n-max 维持 1；接受率未超昨日头，不判优劣。
+5. **上游与 fork**：b13146 → b13171（+25，核心 #33937）；#34330 XDNA2 NPU 仍 open/OFF；#33745 Vulkan 融合 MoE kernel（他人 RTX5090 +5.6~8.1%）本机 fork 零命中，P1 观察；gufo/kyuz0 为 ROCm/NPU 路线不直接套用。fork HEAD 仍 `75147a27e`（10-24）。
+6. **新增工具（20 个）**：GGUF 元数据/张量/合并/去 MTP 工具集（`gguf-meta` / `gguf-tensors` / `gguf-merge-mtp` / `gguf-strip-mtp`）、MTP 触发与深度探针（`probe-mtp-trigger` / `probe-mtp-series` / `exp-mtp-depth` / `bench-cold-mtp`）、质量探针（`quality-mag` / `quality-deep`）、并行测速（`bench-mag-generic` / `bench-llama-same` / `bench-decode`）、imatrix 语料生成（`gen-imatrix-corpus`）、显存治理（`cleanup-20261212` 两版）、状态恢复实验（`exp-hybrid-restore`）等。
+7. decode 59.95 / 71.14 / 68.55 t/s 落噪声带不判回归；MTP 84.4% → 83.12% → 84.42%（换头清零，口径不可横比）；h3 配置连续零漂移。
 
 ## 通用前置（必读）
 

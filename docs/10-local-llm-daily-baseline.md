@@ -1,4 +1,4 @@
-# 本机大模型运行基线快照（起始 2026-11-06，持续更新至 2026-12-11）
+# 本机大模型运行基线快照（起始 2026-11-06，持续更新至 2026-12-14）
 
 来源：本机每日自动探测（无浏览器、全免登录 API 通道），起始 2026-11-06 05:00 (GMT+8)，随日报滚动修订。
 本篇只保留**对部署有复用价值**的部分：实测基线表、参数漂移项、上游动态、优化候选清单、风险项、测速纪律、离线排障。
@@ -309,6 +309,22 @@ cd $HOME/llama-qwen4exp-rocmfpx && git pull && cmake --build build-vk4 --target 
 7. **出片侧 h3 配置零漂移**（B2/B4/B7/B8/B12 延续），Mesa deb 备份仍缺失、h3-ncnn-vulkan 仍 P1 未实测。
 
 详见 `docs/2026-12-10-daily-report.md`、`docs/2026-12-11-daily-report.md` 与 `models/qwen4-35b-a3b/`。
+
+---
+
+## 十七、2026-12-12 ~ 12-14 增量结论（Qwen4 期）
+
+**基线订正**：decode 12-12 中位 59.95（8 次，含冷启动弃用）/ 12-13 中位 71.14（换头+重启，变量不唯一）/ 12-14 中位 **68.55** t/s（3 次，n64 temp0，PID 3726455 未重启），配置零变更、均落 **59.95–71.14 噪声带**，**不判提升/回归**。MTP 接受率 84.4% →（换头清零）83.12% → **84.42%**（均为启动累计，口径窗口不同不可横比；换头后 draft 从 Q4_K_M 换为 `mtp-b-em-iq4nl-outq4k`，1140 MB）。上游 b13146 → **b13171**（+25，12-11），落后约 2290 → **2295 build**；fork HEAD 仍 `75147a27e`（10-24）。VRAM 46.6 / 46.87 GiB / 59%，温度 53–55 °C。host 未收窄延续递增（12-07 记 59+、12-13 记 65+ 日）。4096 prefill 标准基线对新 draft 头**仍缺**，**A2 仍为 P0**。
+
+1. **★ 长上下文 decode 崩塌：实测确凿但未稳定复现（P0 受控复现，禁改生产）**：12-12 同进程测得短 prompt 40.68–66.98、n_prompt=1,778 → 12.70、14,223 → **2.90 t/s**（降 95%）；12-13 同法 1,657/4,314/9,004/3,004 token → 60.73/67.38/62.83/61.71 t/s，**未复现**。变量不唯一（换头+重启+prompt 分布），310k 字符仅 3,004 token 说明重复文本被 tokenizer 高度压缩。上游 #33937（Vulkan LIGHTNING_INDEXER 无 fp16 设备落 CPU）提供候选机制，本机 gfx1151 有 fp16、fork 缺该修复，理论上不直接受益。**判定：单次现象、机制未定论**；须独立只读 llama-bench 分级复现（`-p 128,2048,8192,16384`）后再定论，复现前不改配置、不对外发布结论。
+2. **★ issue #34491：同硬件同模型族输出 KLD 4×，MTP 质量核对升级 P0**：395/gfx1151 上 Qwen4-35B `UD-Q6_K_XL` CPU vs Vulkan KLD 0.0325 vs Qwen3.6 的 0.0080；CPU vs CPU 双构建 0.0316 → 非 Vulkan 数学 bug，疑 MoE router top-k 边界敏感（他人推测）。症状：句中混入 CJK/西里尔/英文词、杜撰词、语法错误。本机同款硬件 + Qwen4 系列 + MTP n1，必须做中英文人工核对，不可仅凭 t/s 判定。**风险引用 llama.cpp #27950 经 API 核实 Not Found、无法溯源，作废**；以 #34491 为替代一手证据。
+3. **★ backend_sampling 开关：P1 → 已验证无效，不启用**：本机 fork `params.sampling.backend_sampling` 注册为**请求期字段**（`server-schema.cpp:187`、`server-context.cpp:1862`，`n_probs>0` 自动禁用），无需重启；`params.draft.backend_sampling` 启动期锁定（本机无 `-bs`，恒 false）。6 场景 ×6–8 次交替 A/B：true vs false 仅 **+0.3~0.8%**（噪声带内），seed42 输出逐字一致（293 字符）。他人 +18% 场景为 RX7800XT + 22 层 CPU MoE 卸载，本机 `-ngl 999` 全驻留无可卸开销。保持默认 false。
+4. **MTP draft 头量化 A/B 方向（他人一手佐证）**：llamaperf f51751c0 @8060S：Q4_K_M + q8_0 KV + **Q8_0 MTP 头 + 2 draft** → 53.9 decode / 626 prefill，「MTP 头 BF16→Q8_0 是最大增益」，3 tokens 反降 35–40。本机自建 `*-em-*` 变体（b=IQ4_NL experts + Q4_K out 在线，c/d/e 未 bench `[UNVERIFIED]`）方向一致但接受率未超昨日头；n-max 维持 1。llamaperf 56a3d4a5（同款 395）：MTP 64K 内无益、128K +4%、256K +12%，佐证长 ctx 下投机收益与后端路径强相关。
+5. **上游 #33937 + #34330 + 本机 fork 状态**：#33937（merged 12-10）为 QSA indexer 无 fp16 设备落 CPU 的修复，本机有 fp16 不直接受益、仅作长上下文候选机制；PR #34330 XDNA2 NPU 后端仍 open、默认 OFF、无 Q4_K/Vulkan 覆盖；12-12/13 PR 群（#34489 跨设备 copy 竞态、#34517 OpenCL、#33479 MoE TP、#34350 serve service mode、#34622/29534/34619 等）均不命中本机 Vulkan iGPU。gufo 12-12/13 五连 + kyuz0 12-11 三连（FAST MTP 服务化迭代）为 ROCm/NPU 路线，不直接套用。
+6. **PR #33745 Vulkan 融合 MoE kernel**（他人实测 RTX5090 Qwen3.6-35B +8.1%、8 MoE 几何均值 +5.6%）：本机 fork `git log --grep` 零命中，未落地；5090 数据不外推 iGPU，P1 观察。
+7. **出片侧 h3 配置连续零漂移**（B2 画幅 800×448/steps12、B4 母版 1920×1080、B7 `.env` 生效范围、B8 ComfyUI 8188 无监听、B12 llm.model 不同步、B13 api_key 占位 + Mesa deb 备份缺失均延续）；`out_range=tv`、draft LoRA `SDCPP_LORA_SCALE=1.0`、每段 sd-cli 重载 ~40 GiB / 2.5 min 固定开销为真绿项。ncnn-vulkan 仍 P1 未实测、不进生产。
+
+详见 `docs/2026-12-12-daily-report.md`、`docs/2026-12-13-daily-report.md`、`docs/2026-12-14-daily-report.md` 与 `models/qwen4-35b-a3b/`。
 
 ---
 

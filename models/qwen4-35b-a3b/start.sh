@@ -25,8 +25,11 @@
 #      每个 ubatch 只 pread 命中的行。不传 -mp 会因缺少该张量而加载失败。
 #   3. abliteration 只改 L8–L33 的 78 个残差写投影（SC117 声明 834/912 张量
 #      字节一致），量化用 Unsloth 官方 imatrix（632 entries / 93 chunks）。
-#   4. --ngram-cache 默认 256 MiB；表 10.7 GiB，调大可提高命中率但吃 host RAM
-#      (GTT 池 30.47 GiB，别超过 4096)。
+#   4. --ngram-cache 默认 0（禁用行缓存）。2026-12-14 四档 A/B 实测：cache 0 /
+#      144 / 576 MiB、direct vs buffered 全部落在噪声带（prefill ±1.5%、decode ±5%），
+#      随机读被计算完全掩盖，缓存在 1.3% 覆盖率下是纯冗余 → 取 0 省 host RAM。
+#      注：该参数只取 2 的幂档（n_slots = 2^floor(log2(cache/72B))，见
+#      llama-ple-disk.cpp:96-101），设 256 实际只拿到 144 MiB。
 #   5. MTP：主文件内已含 blk.40.nextn.*，但 fork 的 draft-mtp 实现要求独立的
 #      ctx_dft（common/speculative.cpp 里 GGML_ASSERT(ctx_dft)），因此 MTP 档
 #      必须另给 -md 的 draft GGUF（unsloth 的 mtp-Qwen4-35B-A3B-Q8_0.gguf，
@@ -64,11 +67,13 @@ if [[ -z ${ALIAS:-} ]]; then
     esac
 fi
 MMPROJ=$BASE/mmproj-BF16.gguf
-# 草稿模型：默认用自量化的 Q4_K_M（1.39 GiB / 5.90 BPW，output 与 experts 走 q4_K，
-# token_embd 保 Q8_0）。2026-12-05 三轮交替实测：Q8_0 中位 55.15、Q4_K_M 中位 57.13 t/s
-# （+3.6%），草稿接受率无实质差异（76–80%）。原始 Q8_0 保留在目录里可回滚。
-# 注意 Q3_K_M 反而更差（接受率 71.6%、56.75 t/s），别继续往下压。
-DRAFT=${DRAFT:-/home/<user>/models/qwen4-35b-a3b-abliterated/mtp-Qwen4-35B-A3B-Q4_K_M.gguf}
+# 草稿模型：2026-12-13 起默认用 b 变体（1140 MB），在 Q4_K_M 基础上把 token_embd
+# 从 Q8_0 降到 IQ4_NL —— 与主模型 P1Q5dense 的 token_embd 同类型，省 254 MB 常驻显存。
+# 依据：该张量在 MTP 里只对草稿 token 做行查表（每步 1 行），不参与带宽；五变体实测
+# decode 64.93 vs 基线 65.28（−0.5%，噪声内），P1 命中率 0.8407 vs 0.8317（+0.9pp）。
+# 回滚：把下面的路径换成 mtp-Qwen4-35B-A3B-Q4_K_M.gguf（1394 MB，token_embd=Q8_0）。
+# 其余变体（c/d/e）全部慢于基线，勿用；Q3_K_M 更差（接受率 71.6%），别继续往下压。
+DRAFT=${DRAFT:-/home/<user>/models/qwen4-35b-a3b-abliterated/mtp-b-em-iq4nl-outq4k.gguf}
 PORT=${PORT:-8080}
 SUFFIX=$(id -u)
 LOG=/tmp/qwen4-35b-a3b-server-$SUFFIX.log
@@ -185,9 +190,25 @@ esac
 # PLE 表：-mp 隐含 --ngram-on-disk（表不入显存，每个 ubatch 只 pread 命中的行）
 # 2026-12-05 实测 on-disk 与「整表进显存」的 prefill 完全一致（832 vs 827 t/s @10.4K），
 # 说明磁盘随机读不是瓶颈，故保持 on-disk 省显存。PLE_ON_DISK=0 的对照档保留仅供复测。
+# A/B 开关（2026-12-14）：/tmp/q4-ngram 三行 = cache MiB / io 线程 / direct(1|0)。
+# 注意 cache 实际生效值是 2 的幂档：n_slots = 2^floor(log2(cache_MB*MiB/72B))，
+# 即 256 只能拿到 144 MiB（源码 llama-ple-disk.cpp:96-101 实测日志印证）。
+# 结论固化后必须删除本开关。
+NGRAM_CACHE_MB_EFF=${NGRAM_CACHE_MB:-0}
+NGRAM_IO_THREADS_EFF=${NGRAM_IO_THREADS:-64}
+NGRAM_DIRECT=1
+if [[ -f /tmp/q4-ngram ]]; then
+    _ng_c=$(sed -n '1p' /tmp/q4-ngram | tr -d '[:space:]')
+    _ng_t=$(sed -n '2p' /tmp/q4-ngram | tr -d '[:space:]')
+    _ng_d=$(sed -n '3p' /tmp/q4-ngram | tr -d '[:space:]')
+    [[ -n $_ng_c ]] && NGRAM_CACHE_MB_EFF=$_ng_c
+    [[ -n $_ng_t ]] && NGRAM_IO_THREADS_EFF=$_ng_t
+    [[ -n $_ng_d ]] && NGRAM_DIRECT=$_ng_d
+fi
 PLE_ARGS=()
 if [[ ${PLE_ON_DISK:-1} == 1 && $PLE != none ]]; then
-    PLE_ARGS=(-mp "$PLE" --ngram-cache "${NGRAM_CACHE_MB:-256}" --ngram-io-threads "${NGRAM_IO_THREADS:-64}")
+    PLE_ARGS=(-mp "$PLE" --ngram-cache "$NGRAM_CACHE_MB_EFF" --ngram-io-threads "$NGRAM_IO_THREADS_EFF")
+    [[ $NGRAM_DIRECT == 0 ]] && PLE_ARGS+=(--no-ngram-direct-io)
 fi
 
 # MTP 默认开（2026-12-05 实测 n=1 最优：43.76 -> 55.15 t/s，+26%）；
@@ -241,6 +262,17 @@ CTX_CACHE_RAM=${CTX_CACHE_RAM:-$(( N_PARALLEL > 1 ? 0 : 8192 ))}
 #   关闭后 MTP 仍正常（实测 draft_n=63 / accepted=56 / 62.37 t/s）。
 #   代价：失去跨任务 prompt cache 复用；同对话续轮不受影响（槽内 KV 仍保留）。
 CTX_CHECKPOINTS=${CTX_CHECKPOINTS:-$(( N_PARALLEL > 1 ? 0 : 1 ))}
+# A/B 开关：/tmp/q4-slotpath 第 1 行写目录 → 启用 --slot-save-path（KV/SSM 状态快照落盘）。
+# 2026-12-12 起配合 server-context.cpp 的 hybrid 复用补丁使用：restore 后不再强制
+# full re-processing（checkpoints 为空但 memory 已完整还原时直接复用 pos）。
+SLOT_ARGS=()
+if [[ -f /tmp/q4-slotpath ]]; then
+    _sp=$(head -n1 /tmp/q4-slotpath | tr -d '[:space:]')
+    if [[ -n $_sp ]]; then
+        mkdir -p "$_sp"
+        SLOT_ARGS=(--slot-save-path "$_sp")
+    fi
+fi
 if (( N_PARALLEL > 1 )); then
     TUNING=(
         -ctk q8_0 -ctv q8_0
@@ -268,7 +300,7 @@ CMD=(
 UI_PATH=${UI_PATH-/home/<user>/llama-ui-zh}
 [[ -n $UI_PATH && -d $UI_PATH ]] && CMD+=(--path "$UI_PATH")
 
-CMD+=( "${TUNING[@]}" "${REASONING[@]}" --fit off --metrics --host 0.0.0.0 --port "$PORT" )
+CMD+=( "${TUNING[@]}" "${SLOT_ARGS[@]}" "${REASONING[@]}" --fit off --metrics --host 0.0.0.0 --port "$PORT" )
 
 API_KEY_FILE=${API_KEY_FILE-/home/<user>/.llama-api-key}
 if [[ -f $API_KEY_FILE ]]; then
