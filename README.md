@@ -76,6 +76,8 @@
 │   ├── 2026-12-12-daily-report.md       # 长上下文 decode 崩塌实测、#33937、b13171
 │   ├── 2026-12-13-daily-report.md       # draft 头换 b 变体、崩塌未复现、MTP 头量化佐证
 │   ├── 2026-12-14-daily-report.md       # #34491 输出 KLD 4×、#27950 作废、backend_sampling 验证
+│   ├── 2026-12-15-daily-report.md       # 四项参数变更未归因、上游 b13269、1M 深度衰减表
+│   ├── 2026-12-16-daily-report.md       # ★ prefill 4096 基线闭合 988.98、b13344、llama.cpp vs Ollama
 │   └── 2026-11-*.md                     # 每日增量专题与运行快照，见「近期同步」
 ├── models/
 │   ├── qwen3.6-35b-a3b-moe/             # start.sh + benchmarks + legacy-params
@@ -579,6 +581,16 @@ Strix Halo Vulkan pp 修复后 vs ROCm（kblip，他人实测）：16k 633/346�
 5. **上游与 fork**：b13146 → b13171（+25，核心 #33937）；#34330 XDNA2 NPU 仍 open/OFF；#33745 Vulkan 融合 MoE kernel（他人 RTX5090 +5.6~8.1%）本机 fork 零命中，P1 观察；gufo/kyuz0 为 ROCm/NPU 路线不直接套用。fork HEAD 仍 `75147a27e`（10-24）。
 6. **新增工具（20 个）**：GGUF 元数据/张量/合并/去 MTP 工具集（`gguf-meta` / `gguf-tensors` / `gguf-merge-mtp` / `gguf-strip-mtp`）、MTP 触发与深度探针（`probe-mtp-trigger` / `probe-mtp-series` / `exp-mtp-depth` / `bench-cold-mtp`）、质量探针（`quality-mag` / `quality-deep`）、并行测速（`bench-mag-generic` / `bench-llama-same` / `bench-decode`）、imatrix 语料生成（`gen-imatrix-corpus`）、显存治理（`cleanup-20261212` 两版）、状态恢复实验（`exp-hybrid-restore`）等。
 7. decode 59.95 / 71.14 / 68.55 t/s 落噪声带不判回归；MTP 84.4% → 83.12% → 84.42%（换头清零，口径不可横比）；h3 配置连续零漂移。
+
+## 近期同步（2026-12-15 ~ 12-16）：prefill 基线闭合、参数漂移待归因、换引擎路线排除
+
+两篇源日报落 `docs/`（提炼重写）；更新 `docs/10` 第十八节与 `models/qwen4-35b-a3b/README.md`；drama/、director-console/ 无源变更，未动。
+
+1. **★★ A2 长期空基线首度闭合**：12-16 现场 `prompt_n=4101` 得 **prefill 4096 = 988.98 t/s**，此前自 12-06 切 Qwen4 后 4096/16K/32K 长期缺基线；该值仅对当前 draft 头 + 512K ctx 有效，作为长上下文崩塌受控复现的对照。旧 Qwen3.6 期 pp4096 1463.91 属不同权重，不可连趋势。
+2. **★ 12-14 22:49 四项参数变更未归因 `[UNVERIFIED]`**：`--ngram-cache 256→0`、新增 `-b 4096` / `--context-shift` / `--cache-idle-slots`，同日 gufo #1901 反方向让 n-gram 表慢存储驻留；变更动机无记录，不据 decode 数字判增益/回归，须核对操作者意图。
+3. **★ llama.cpp vs Ollama 同 GPU 一手（排除换引擎优化）**：RX5700XT/RDNA1 上同权重 decode 差 <0.4%、prefill 差 <4%（kextcache.com，WebFetch 一手，非同硬件）；不支持以换 Ollama 提速。llamaperf Q6_K + Gufo/DFlash2 drafter code 113–119 t/s 佐证高级 drafter 是 decode 差距主因之一，本机 fork 无该权重。
+4. **★ 上游 b13269 → b13344（+173 build 两日）**：12-14/15 PR 群多为 SYCL/Adreno/CUDA/server，本机 Vulkan gfx1151 零直接命中；#34730 内嵌 MTP 头警告不影响本机外挂 `-md` draft；fork `git log --grep` 对全部候选零命中，HEAD 仍 `75147a27e`（10-24），落后 2,500+ build。
+5. decode 12-15 **67.16** / 12-16 **62.88** t/s 落噪声带不判回归（12-16 −6.4% 为重启噪声、配置零漂移）；MTP 累计接受率 83.26% / 85.78%（口径窗口不同不可横比，请求级 93.8% 属小样本单列）；VRAM 45.55 GiB / 96；host 未收窄 66+ 日；h3 连续零漂移、Mesa deb 备份仍缺。
 
 ## 通用前置（必读）
 

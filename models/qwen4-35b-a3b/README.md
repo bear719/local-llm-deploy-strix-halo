@@ -32,7 +32,7 @@
 | 思考链 | 必须 `chat_template_kwargs.enable_thinking=false`；单传 `reasoning_effort=off` 实测 **500** |
 | 质量 | P1 A/B 3/3 正常；1M 档 07:12 探针 3/3 正常（`rep=1`） |
 
-## 近期专题（2026-12-08 ~ 12-11）
+## 近期专题（2026-12-08 ~ 12-16）
 
 - **投机后端候选：DFlash2**（`docs/2026-12-08-daily-report.md`）：lemonade #4293 一手实测（同硬件 gfx1151 / ROCm b12817，Qwen3.6-35B-A3B-UD-Q4_K_XL + 544 MB Q8_0 draft，`--spec-type draft-dflash --spec-draft-n-max 7`）decode **34.79 → 84.61–97.1 t/s**。本机 fork `--help` 确认支持 `draft-dflash` / `draft-dspark`，但 draft 权重零命中；draft 头为 Qwen3.6 训练、与 P1Q5dense 兼容性 `[UNVERIFIED]`，ROCm 倍数不可外推到本机 Vulkan。列 P1：下载到 `$HOME/models` → 离线 smoke test → A/B，不进生产。
 - **★ 上游 RDNA3 RADV prefill 回退**（`docs/2026-12-09-daily-report.md`）：#32528（merged）对所有 `AMD_RDNA3` 开 `cm1 MMQ magic bias`，890M pp4096 回退最高 9%；修复 #33651 仍 open。本机 fork b10824 早于两者、当前不受影响；未来升级 **禁止单独 cherry-pick #32528**，必须 #32528 + #33651 成对，升级前后各跑 `llama-bench -p4096 -r3` 对比。
@@ -62,6 +62,15 @@
 - **★ 上游 b13146 → b13171（+25）**：核心 #33937；#34302 rpc qwen4exp custom op 崩溃修复、#33440 CPU RVV F16/F8 dot 均不命中。PR #33745 Vulkan 融合 MoE kernel（他人 RTX5090 Qwen3.6-35B +8.1%、8 MoE 几何均值 +5.6%）本机 fork `git log --grep` 零命中，P1 观察、5090 数据不外推 iGPU。fork HEAD 仍 `75147a27e`（10-24），落后约 2295 build。
 - **ngram-cache 四档 A/B 结论（12-14，已固化进 `start.sh`）**：cache 0 / 144 / 576 MiB、direct vs buffered 全部落噪声带（prefill ±1.5%、decode ±5%），随机读被计算完全掩盖，1.3% 覆盖率下缓存是纯冗余 → **默认取 0 省 host RAM**。注意该参数只取 2 的幂档（`n_slots=2^floor(log2(cache/72B))`，`llama-ple-disk.cpp:96-101`），设 256 实际只拿 144 MiB。
 - **decode 与 MTP 基线**：12-12 中位 59.95 / 12-13 71.14（换头+重启）/ 12-14 **68.55** t/s，落噪声带不判回归；MTP 84.4% → 83.12%（换头清零）→ 84.42%（启动累计，口径不可横比）。显存约 46.6–46.9 GiB / 96。`start.sh` 已更新为 12-14 版（draft b 头 + ngram-cache 0 + slot-save-path A/B 开关）。
+
+### 2026-12-15 ~ 12-16 新增（prefill 基线闭合 + 换引擎路线排除）
+
+- **★★ 4096 prefill 基线首度闭合 = 988.98 t/s（12-16 本机现场实测）**：`prompt_n=4101 / n_predict=1 / temp0 / cache_prompt=false`，来源 `/completion.timings.prompt_per_second`。此前自 12-06 切 Qwen4 后 4096/16K/32K prefill 长期标注「A2 仍为 P0、基线缺」，本值仅对当前 draft 头 + 512K ctx 有效，作为长上下文崩塌受控复现的对照基准。旧 Qwen3.6 期 pp4096 1463.91 ± 22.39 属不同权重，**不可连趋势**；16K/32K 缺口未补。
+- **★ llama.cpp vs Ollama 同 GPU 一手（排除换引擎优化）**：RX5700XT/gfx1010/RDNA1/RADV 26.1.6 上 Qwen3.5 9B Q4_K_M decode 51.9 vs 52.0（差 <0.4%）、prefill 523.9 vs 504.6（llama.cpp +3.8%）；Qwen2.5 7B decode 64.5 vs 64.3。来源 <https://kextcache.com/llama-cpp-vs-ollama/>（12-15，WebFetch 一手，非同硬件）。同权重 decode 差 <0.4% → **不把换 Ollama 列为本机优化项**。
+- **★ 高级 drafter 是 decode 差距主因之一（他人实测）**：llamaperf Qwen4-35B Q6_K @Strix Halo 48GB / b13070 Vulkan：无 draft 44–45、Q6_K MTP sidecar prose 47 / code 69（单次 74.5）、**Gufo + DFlash2 drafter prose 73 / code 113–119**、19.8K prompt prefill 756 t/s。本机 fork 的 DFlash2 draft 权重零命中（延续 12-08 P1 判定），不外推。AMD 社区 177B Flash-Next UD-IQ4_XS 自定义 HIP fork decode 44–45（MTP draft2 接受 70–77%）vs 无 MTP 26–28、ROCm10 把 pp8192 ~1075→~1215 t/s → 收益主要在 prefill 且为 HIP 路线，本机 Vulkan 不直接套。
+- **★ 12-14 22:49 四项参数变更未归因 `[UNVERIFIED]`**：`--ngram-cache 256→0`（与 gufo #1901「n-gram 表慢存储驻留」方向相反）、新增 `-b 4096` / `--context-shift` / `--cache-idle-slots`；变更动机无记录，decode 67.16（12-15）/ 62.88（12-16）落噪声带，**不据此判增益/回归**，须向操作者核对。
+- **上游 b13171 → b13269（+98）→ b13344（+75），落后 2,500+ build**：12-14/15 PR 群（#34730 内嵌 MTP 头跳过警告——本机外挂 `-md` 不受影响；#33830 RDNA4 fp8；#34197/#34104/#34421；#34732 HIP RDNA2；12-15 的 #34837/#34836/#34401/#34832/#32076/#34824/#34267 多为 SYCL/Adreno/CUDA/server）本机 Vulkan gfx1151 **零直接命中**；fork `git log --grep` 对 #33170/#34197/#34104/#34421/#33745/#34730/#33651/#32528/#33937/#34330/#34202/#34398/#34824 全 0 命中，HEAD 仍 `75147a27e`（10-24）。gufo 12-15 `160ac3e3`（GTT 会话状态按 cgroup 计费）对应本机历史 GTT 分歧议题，升级时关注。
+- **decode 与 MTP 基线补充**：12-15 中位 **67.16**、12-16 中位 **62.88** t/s（n64 temp0，均落噪声带）；MTP 累计接受率 83.26% / 85.78%（口径窗口不同不可横比），请求级 93.8% 属 32 token 小样本单列；VRAM 45.55 GiB / 96（12-15）；12-14/12-15 两次重启 PID 3726455→108532→3623146。draft 头仍 `mtp-b-em-iq4nl-outq4k.gguf`，n-max 1 不变。
 
 ## 禁止事项
 

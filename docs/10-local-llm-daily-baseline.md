@@ -1,4 +1,4 @@
-# 本机大模型运行基线快照（起始 2026-11-06，持续更新至 2026-12-14）
+# 本机大模型运行基线快照（起始 2026-11-06，持续更新至 2026-12-16）
 
 来源：本机每日自动探测（无浏览器、全免登录 API 通道），起始 2026-11-06 05:00 (GMT+8)，随日报滚动修订。
 本篇只保留**对部署有复用价值**的部分：实测基线表、参数漂移项、上游动态、优化候选清单、风险项、测速纪律、离线排障。
@@ -325,6 +325,22 @@ cd $HOME/llama-qwen4exp-rocmfpx && git pull && cmake --build build-vk4 --target 
 7. **出片侧 h3 配置连续零漂移**（B2 画幅 800×448/steps12、B4 母版 1920×1080、B7 `.env` 生效范围、B8 ComfyUI 8188 无监听、B12 llm.model 不同步、B13 api_key 占位 + Mesa deb 备份缺失均延续）；`out_range=tv`、draft LoRA `SDCPP_LORA_SCALE=1.0`、每段 sd-cli 重载 ~40 GiB / 2.5 min 固定开销为真绿项。ncnn-vulkan 仍 P1 未实测、不进生产。
 
 详见 `docs/2026-12-12-daily-report.md`、`docs/2026-12-13-daily-report.md`、`docs/2026-12-14-daily-report.md` 与 `models/qwen4-35b-a3b/`。
+
+---
+
+## 十八、2026-12-15 ~ 12-16 增量结论（Qwen4 期）
+
+**基线订正**：decode 12-15 中位 **67.16**（4 次 n64 temp0，取后 3 次）/ 12-16 中位 **62.88**（3 次 n64 temp0），均落 **59.95–71.14 噪声带**，不判提升/回归（12-16 −6.4% 系重启后负载/采样噪声，配置零漂移）。MTP 累计接受率 12-15 **83.26%** / 12-16 **85.78%**（启动累计，口径窗口不同不可横比；请求级 93.8% 属 32 token 小样本，单列不并表）。上游 b13171 → **b13269**（+98，12-14）→ **b13344**（+75，12-15），落后约 2295 → **2,500+ build**；fork HEAD 仍 `75147a27e`（10-24）。VRAM 45.55 GiB / 96（47.4%，12-15）；进程 12-14 22:49 重启 PID 3726455→108532，12-15 再重启→3623146。host 未收窄延续递增（12-13 记 65+ 日、12-15 记 66+ 日）。**4096 prefill 基线首度闭合：988.98 t/s（prompt_n=4101，12-16 现场实测，A2 从 P0 转已闭合）**；旧 Qwen3.6 期 pp4096 1463.91 属不同权重不可连趋势；16K/32K 缺口未补。
+
+1. **★★ A2 空基线闭合**：12-16 现场 `prompt_n=4101 / n_predict=1 / temp0 / cache_prompt=false` 得 988.98 t/s。此前自 12-06 切 Qwen4 后 4096/16K/32K 长期缺口，本值仅对当前 draft 头 + 512K ctx 有效，用于长上下文崩塌受控复现的对照基准。
+2. **★ 12-14 22:49 四项参数变更，动机未记录 `[UNVERIFIED]`**：`--ngram-cache 256→0`、新增 `-b 4096`、`--context-shift`、`--cache-idle-slots`；同日 gufo `de9691c7`（#1901）反方向让 n-gram 表慢存储驻留。变更不可归因，不据 decode 数字判增益/回归，须向操作者核对。
+3. **★ llama.cpp vs Ollama 同 GPU 一手（排除换引擎路线）**：RX5700XT/RDNA1/RADV 26.1.6 上 Qwen3.5 9B Q4_K_M decode 51.9 vs 52.0（差 <0.4%）、prefill 523.9 vs 504.6（llama.cpp +3.8%）；Qwen2.5 7B decode 64.5 vs 64.3。<https://kextcache.com/llama-cpp-vs-ollama/>（12-15，WebFetch 一手）。非同硬件，但同权重 decode 差 <0.4% → **不把换 Ollama 列为优化项**。
+4. **★ 高级 drafter 是 decode 差距主因之一**：llamaperf Qwen4-35B Q6_K @Strix Halo 48GB / b13070：无 draft 44–45、Q6_K MTP sidecar code 69–74.5、**Gufo + DFlash2 drafter code 113–119**、19.8K prefill 756 t/s。本机 fork 无 DFlash2 权重（零命中），不外推；与 12-10 的 DFlash2 P1 候选判定一致。AMD 社区 177B Flash-Next UD-IQ4_XS 自定义 HIP fork decode 44–45（MTP draft2 接受 70–77%）vs 无 MTP 26–28、ROCm10 把 pp8192 ~1075→~1215 t/s → 收益主要在 prefill 且为 HIP 路线，本机 Vulkan 不直接套。
+5. **上游 12-14/15 命中核查**：PR #34730（内嵌 MTP 头跳过警告，本机 draft 为外挂 `-md` 不受影响）、Vulkan 群 #33830（RDNA4 fp8）、#34197/#34104/#34421（本机 Q4_K 不命中）、#34732（HIP RDNA2）、12-15 群 #34837/#34836/#34401/#34832/#32076/#34824/#34267（SYCL/Adreno/CUDA/server）**本机零直接命中**；fork `git log --grep` 对 #33170/#34197/#34104/#34421/#33745/#34730/#33651/#32528/#33937/#34330/#34202/#34398/#34824 全 0 命中。gufo 12-15 `160ac3e3`（GTT 会话按 cgroup 计费）对应本机历史 GTT 分歧议题，升级时关注。
+6. **出片侧 h3 连续零漂移**：config mtime 仍 11-19；B2 steps=12/800×448、B4 母版横屏、B7 `.env` 仅面板生效、B8 ComfyUI 8188 无监听、B12 llm.model 旧名、B13 api_key 空、Mesa deb 备份缺失均延续；本机走 C++ sd-cli 路线（build-vk6 无）。ncnn-vulkan（1.64–1.81×，rough-mode K/V 复用）本机未装未测、禁进生产；P2 旁证 EVO-X3 ComfyUI+ROCm 1344×768/8 steps/99.5GB 组件与本机路线不同，仅作旁证。
+7. **风险引用状态**：llama.cpp #27950 经 API 核实 Not Found（作废，延续）；替代一手仍为 #34491（KLD 4×，MTP 质量核对 P0），任何 n-max≥2 A/B 必须人工核对逐字输出。
+
+详见 `docs/2026-12-15-daily-report.md`、`docs/2026-12-16-daily-report.md` 与 `models/qwen4-35b-a3b/`。
 
 ---
 
