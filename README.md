@@ -78,6 +78,8 @@
 │   ├── 2026-12-14-daily-report.md       # #34491 输出 KLD 4×、#27950 作废、backend_sampling 验证
 │   ├── 2026-12-15-daily-report.md       # 四项参数变更未归因、上游 b13269、1M 深度衰减表
 │   ├── 2026-12-16-daily-report.md       # ★ prefill 4096 基线闭合 988.98、b13344、llama.cpp vs Ollama
+│   ├── 2026-12-17-daily-report.md       # v1.2.0 正式版 + b13385、gufo #2115 UMA/GTT、tela 仅 NVIDIA
+│   ├── 2026-12-18-daily-report.md       # ★ PLE 重叠静默劣化 #34916、b13435 --moe-cache-fit、#35040/#35039
 │   └── 2026-11-*.md                     # 每日增量专题与运行快照，见「近期同步」
 ├── models/
 │   ├── qwen3.6-35b-a3b-moe/             # start.sh + benchmarks + legacy-params
@@ -134,6 +136,7 @@
 │   ├── npu-*.py  npu-reindex.sh         # NPU 侧车/索引/去重/审计/健康/门控/混合检索工具集
 │   ├── medcalc.py                       # ★ 临床评分规则引擎（21 项，参数带单位 + 文献标注）
 │   ├── mcp-local.py  structured.py      # 本地 MCP 5 工具 + 结构化输出封装
+│   ├── wb-openai-adapter.py             # WorkBuddy 官方 CLI 网关 → OpenAI /v1 兼容适配器（伪流式 SSE）
 │   ├── who-connects.py                  # 只读连接监控（frp 穿透来源判定）
 │   ├── frps-audit.sh  frps-audit-revert.sh # frps 侧真实 IP 审计与回滚
 │   ├── ask-local.sh                     # 一条命令查本地文档库
@@ -591,6 +594,19 @@ Strix Halo Vulkan pp 修复后 vs ROCm（kblip，他人实测）：16k 633/346�
 3. **★ llama.cpp vs Ollama 同 GPU 一手（排除换引擎优化）**：RX5700XT/RDNA1 上同权重 decode 差 <0.4%、prefill 差 <4%（kextcache.com，WebFetch 一手，非同硬件）；不支持以换 Ollama 提速。llamaperf Q6_K + Gufo/DFlash2 drafter code 113–119 t/s 佐证高级 drafter 是 decode 差距主因之一，本机 fork 无该权重。
 4. **★ 上游 b13269 → b13344（+173 build 两日）**：12-14/15 PR 群多为 SYCL/Adreno/CUDA/server，本机 Vulkan gfx1151 零直接命中；#34730 内嵌 MTP 头警告不影响本机外挂 `-md` draft；fork `git log --grep` 对全部候选零命中，HEAD 仍 `75147a27e`（10-24），落后 2,500+ build。
 5. decode 12-15 **67.16** / 12-16 **62.88** t/s 落噪声带不判回归（12-16 −6.4% 为重启噪声、配置零漂移）；MTP 累计接受率 83.26% / 85.78%（口径窗口不同不可横比，请求级 93.8% 属小样本单列）；VRAM 45.55 GiB / 96；host 未收窄 66+ 日；h3 连续零漂移、Mesa deb 备份仍缺。
+
+## 近期同步（2026-12-17 ~ 12-18）：v1.2.0 正式版、PLE 静默劣化风险、WorkBuddy 网关适配器
+
+3 个源文件：`tools/wb-openai-adapter.py`（新增）+ 2 篇源日报落 `docs/`（提炼重写）。更新 `docs/10` 第十九节与 `models/qwen4-35b-a3b/README.md`（→ 触发该分支重建）。`drama/*`、`director-console/` 无源变更，未动。
+
+1. **★★ 上游 v1.2.0 正式版（12-16）+ PLE 重叠静默劣化 P0**：v1.2.0 为 v1.1.1 以来首个稳定版，含 MoE cache in-graph、draft/target 共享 buffer、qwen4exp 系列、Vulkan #33170/#33651、ggml v1.3.0；本机 fork `75147a27e` 全零命中。**PR #34916**：qwen4exp PLE 重叠 head 致「加载成功、运行、质量静默下降」——公开微调版把 `head_vocab_sizes` 写成非素数、bf16 舍入后 head 范围重叠。本机正用 qwen4exp fork + PLE / n-gram 表 → **高相关 P0 校验**（核对 `head_offsets` 是否素数、fork 是否含 overlap 检查），禁据此改生产。
+2. **★ b13385 → b13435（+50）`--moe-cache-fit` 与两条 Vulkan/MTP PR**：#34318 系列自动选 MoE 缓存参数，本机 fork 无该开关（与已作废的 `--moe-cache-mib` 机制不同，勿混）；#35040 Vulkan epilogue 换手工融合、#35039 修共享 meta buffer graph reuse（MTP 2×3090 72→55 修复），均 open、未落地。
+3. **★ MTP 边界再获两条同硬件证据**：llamaperf Strix Halo MTP4 接受率跌 35%、反低于 off（39.2 vs 42.8 t/s）；radeon-arena 多引擎对比显示 MTP 草稿头主要帮单用户、**32 并发五组全反降**。本机单用户 n-max1 方向一致，n-max4 明确不取，A4「改 2」仍须受控 A/B + 人工核对。
+4. **★ gufo #2115：96 GiB UMA 诊断与本机一路数一致 + tela 仅 NVIDIA**：`gufo diagnose` 在 RDNA3.5 上检测的正是 103079215104 B（96 GiB），方向与本机大 UMA 固定路线相反、属运维 P1；tela C++ H3 引擎官方明示不支持 AMD/macOS，本机 gfx1151 + Vulkan RADV 不可移植 → h3 继续 sd.cpp / ncnn-vulkan 路线。
+5. **★ 新增工具 `tools/wb-openai-adapter.py`**：把 WorkBuddy 官方 CLI 网关（`codebuddy --serve`）包装成 OpenAI `/v1/chat/completions`，供 Alma 等只认 OpenAI 接口的客户端调用官方限免/订阅模型。仅监听回环、并发上限 3、伪流式 SSE keepalive、job 完即 DELETE 回收；凭据从 env 文件读取、脚本内无明文。归 `tools/`（通用代理工具，非导播台 SSE 同源代理）。
+6. **社区 boot race 检查纳入备选**：Level1Techs 报告 systemd 早于 amdgpu 初始化时 llama-server 静默全 CPU 跑 24 t/s，解法 `ExecStartPre` 等 `llama-server --list-devices` 出现 Vulkan0；本机路线不同、无此报告，纳入启动前检查备选。
+
+decode 57.10 / 59.96 t/s 落噪声带边缘不判回归；MTP 88.85% / 84.15% 分属两次重启起点不可横比；12-18 `/props` 的 size/n_params/n_ctx_train 为 null，标「历史值，待核验」；h3 配置连续零漂移。
 
 ## 通用前置（必读）
 

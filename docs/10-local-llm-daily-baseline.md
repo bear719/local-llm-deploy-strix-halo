@@ -1,4 +1,4 @@
-# 本机大模型运行基线快照（起始 2026-11-06，持续更新至 2026-12-16）
+# 本机大模型运行基线快照（起始 2026-11-06，持续更新至 2026-12-18）
 
 来源：本机每日自动探测（无浏览器、全免登录 API 通道），起始 2026-11-06 05:00 (GMT+8)，随日报滚动修订。
 本篇只保留**对部署有复用价值**的部分：实测基线表、参数漂移项、上游动态、优化候选清单、风险项、测速纪律、离线排障。
@@ -341,6 +341,24 @@ cd $HOME/llama-qwen4exp-rocmfpx && git pull && cmake --build build-vk4 --target 
 7. **风险引用状态**：llama.cpp #27950 经 API 核实 Not Found（作废，延续）；替代一手仍为 #34491（KLD 4×，MTP 质量核对 P0），任何 n-max≥2 A/B 必须人工核对逐字输出。
 
 详见 `docs/2026-12-15-daily-report.md`、`docs/2026-12-16-daily-report.md` 与 `models/qwen4-35b-a3b/`。
+
+---
+
+## 十九、2026-12-17 ~ 12-18 增量结论（Qwen4 期）
+
+**基线订正**：decode 12-17 中位 **57.10** / 12-18 中位 **59.96** t/s（均 n64 temp0，各 3 次，进程两次重启 PID 4080205→15160，配置零漂移、落 59.95–71.14 噪声带边缘，**不判回归**）；MTP 累计接受率 12-17 **88.85%** / 12-18 **84.15%**（分属两次重启的不同起点，**不可横比**）；上游 b13171 → b13269 → b13344 → **b13385**（12-16）→ **b13435**（12-17T19:03Z，+50），落后约 2,500+ build；fork HEAD 仍 `75147a27e`（10-24）。VRAM 42.63 / 41.17 GiB / 96（44.4% / 42.88%），GPU 44–47°C。host 未收窄延续递增（12-15 记 66+ 日、12-17 记 67+、12-18 记 68+ 日）。4096 prefill 复测稳定：12-17 **978.76**（pn4601）/ 12-18 **992.39**（pn3101），A2 已闭合但精确 pn=4096 对照仍缺。12-18 `/props` 的 size/n_params/n_ctx_train 为 null，标「历史值，待核验」。
+
+1. **★★ 上游 v1.2.0 正式版发布（12-16）+ PLE 静默劣化风险 P0**：v1.2.0 为 v1.1.1 以来首个稳定版，含 #33963 MoE cache in-graph、#34202 draft/target 共享 buffer、qwen4exp 系列（#33007/#34164/#34647/#34461/#33702/#33778/#29143）、Vulkan #33170/#33651/#34371/#34104，ggml v1.3.0；本机 fork `75147a27e` 对上述全零命中。**PR #34916（open，12-17）**：qwen4exp PLE（`per_layer_token_embd`）重叠 head 范围致「加载成功、运行、质量静默下降」——公开微调版把 16 head 的 `head_vocab_sizes` 写成非素数 10027008，bf16 舍入后 head 范围重叠。本机正用 qwen4exp fork + PLE / n-gram 表 → **高相关 P0 校验**：核对本机 GGUF `head_offsets` 是否素数、fork 是否含 overlap 检查；无则记待核验，禁改生产。
+2. **★ 两条 Vulkan/MTP PR 未落地**：#35040（open）Vulkan epilogue 替换 MUL_MAT 手工融合（+134/−309），启用 p021/noncontig matvecmul；#35039（open，Fixes #35004）修共享 meta compute buffer graph reuse 丢失，他人实测 2×RTX3090 Qwen3.8-27B MTP 72→55 t/s 修复后恢复，与 #34202 同主题、本机单 GPU 影响待定。均 open，禁提前改配置。
+3. **★ `--moe-cache-fit` 登场（#34318，b13435）**：自动选 MoE 缓存参数（cgroup 内存感知、按需加载张量排除 RAM 检查、借计算 buffer 放大 ubatch、CPU share 规则）；本机 fork 无该开关。与第五节已作废的 `--moe-cache-mib`（`-ngl 999` 下自动禁用）是不同机制，勿混淆。升级后再评估。
+4. **★ gufo #2115 一手：BIOS UMA reserve vs GTT 诊断，测试值 96 GiB 与本机一路数一致**：`gufo diagnose` 在 RDNA3.5 APU 上检测 `mem_info_vram_total`（正是 103079215104 B = 96 GiB），UMA reserve 高于 512MiB+1GiB 即告警「UMA 设回 512MiB 最小再按 GTT 建议启动」。本机 UMA 96 GiB 固定路线与该建议方向相反，属运维 P1；改 UMA/GTT 前必须 deb 备份，禁盲目照搬社区 GTT 176 GiB 路线。
+5. **★ MTP 边界再获两条同硬件证据**：llamaperf `382bc728` Strix Halo 128GB / LM Studio UD-Q4_K_XL：MTP2 优于 off 与 MTP4，**MTP4 短文本接受率跌 35%、反低于 off（39.2 vs 42.8 t/s）**；radeon-arena 多引擎对比：MTP 草稿头主要帮单用户，**32 并发时五组全反降**（llama.cpp 单请求 33–35 t/s、32 并发 118–129）。本机单用户 n-max1 方向一致；A4「改 2」仍须受控 A/B + 人工核对，n-max4 明确不取。
+6. **★ tela C++ H3 引擎核验：仅 NVIDIA，本机排除**：WebFetch 一手 `https://aigcbbs.com/t/tela-h3-cpp-inference-6gb-vram/195`（12-04）。C++20+CUDA 裸机、无 Python 依赖；他人实测 4090 INT8 换角色 48.5→38.7s（1.25×）、冷启动 DiT 加载 3.22×。**官方明示不支持 AMD/macOS**，本机 gfx1151 + Vulkan RADV 不可移植 → h3 继续 sd.cpp / ncnn-vulkan 路线，tela 不构成可用优化项。4 步 pi-H3 DWD / TeaCache 为 NVIDIA 口径思路，是否可借鉴需查本机 `--help`。
+7. **★ 社区 boot race 运维坑（他人实测，可借鉴检查）**：Level1Techs PRO495 192GB + Mesa 26.1.6 报告 systemd 早于 amdgpu 初始化时 llama-server 静默全 CPU 跑 24 t/s，解法 `ExecStartPre` 等 `llama-server --list-devices` 出现 Vulkan0。本机已钉 Mesa 26.0.8 + UMA 96GB、路线不同、无此报告，但纳入 MCSManager 启动前检查清单备选。另 Mesa 25.0 + 1GB carve-out 使 GTT 落 device-local heap decode 掉 21–22 t/s，佐证本机大 UMA carve-out + 禁 NPU 的分法选择。
+8. **质量风险引用状态**：#27950 连续第 2 日经 API 核实 404、无法溯源、**作废**；替代一手仍为 #34491（KLD 4×，疑 MoE router top-k 边界敏感，他人推测未定论）。任何 n-max≥2 A/B 必须人工核对逐字输出。
+9. **出片侧 h3 连续零漂移**：config mtime 仍 11-19；B2/B4/B6/B7/B8/B12/B13 延续、Mesa deb 备份缺失；ncnn-vulkan 3GB 分块（他人 720p 6.63GB、RX9060XT rough-mode 19.43s/步）本机未装未测、禁进生产。新增工具 `tools/wb-openai-adapter.py`（WorkBuddy 官方 CLI 网关 → OpenAI 兼容适配器，归 `tools/`）。
+
+详见 `docs/2026-12-17-daily-report.md`、`docs/2026-12-18-daily-report.md` 与 `models/qwen4-35b-a3b/`。
 
 ---
 
